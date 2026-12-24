@@ -207,6 +207,7 @@ class SileroVAD:
         self._window_bytes = (512 if self.cfg.sample_rate == 16000 else 256) * 2
         self._bytes_per_ms = self.cfg.sample_rate * 2 / 1000.0
         self._window_ms = self._window_bytes / self._bytes_per_ms
+        self._pre_roll_bytes = int(self.cfg.pre_roll_ms / self._window_ms) * self._window_bytes
         self._scorer: _SileroOnnxScorer | None = None
         if prob_fn is not None:
             self._prob_fn = prob_fn
@@ -263,7 +264,8 @@ class SileroVAD:
                         events.append(VADEvent("speech_start", initial, len(initial) / self._bytes_per_ms, prob))
                 else:
                     self._voiced_ms = 0.0
-                    self._pre_roll.clear()
+                    self._pre_roll.extend(win)
+                    del self._pre_roll[: max(0, len(self._pre_roll) - self._pre_roll_bytes)]
                 continue
             self._utterance.extend(win)
             total_ms = len(self._utterance) / self._bytes_per_ms

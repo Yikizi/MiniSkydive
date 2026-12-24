@@ -32,6 +32,9 @@ from ..actions.executor import check_platform_permissions, normalize_device_targ
 from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from ..llm.agent_cli import DEFAULTS as AGENT_DEFAULTS
+from ..llm.agent_cli import is_agent
+from ..llm.agent_cli import list_models as list_agent_models
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
@@ -200,6 +203,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "dialect": rt.cfg.llm.dialect,
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
+                    "agent_fast_model": rt.cfg.llm.agent_fast_model,
+                    "agent_smart_model": rt.cfg.llm.agent_smart_model,
                     "has_api_key": bool(rt.cfg.llm.api_key()),
                     "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 },
@@ -278,6 +283,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     pass
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
                 r.cfg.llm.dialect = llm_in["dialect"].strip()
+            for field_name in ("agent_fast_model", "agent_smart_model"):  # "" = the provider's default
+                if isinstance(llm_in.get(field_name), str):
+                    setattr(r.cfg.llm, field_name, _clean_ascii_field(llm_in[field_name]))
             if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
                 r.cfg.llm.base_url = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
                 if hasattr(r.llm, "_dedup_checked"):
@@ -302,9 +310,21 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 r.cfg.asr.api_key_cleared = val == ""
         for sess in list(sessions._app_sessions.values()):
             await sess.notify_config_updated()
-        if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):
+        if rt.cfg.asr.mode.strip().lower() in ("local", "parakeet") and hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
         return await get_config(req)
+
+    async def agent_models(req: Request) -> JSONResponse:
+        provider = req.query_params.get("provider", "")
+        if not is_agent(provider):
+            return JSONResponse({"error": "unknown provider"}, status_code=400)
+        fast, smart = AGENT_DEFAULTS[provider]
+        out: dict[str, Any] = {"provider": provider, "default_fast": fast, "default_smart": smart, "models": [], "error": None}
+        try:
+            out["models"] = await list_agent_models(provider)
+        except Exception as exc:
+            out["error"] = str(exc)[:240] or type(exc).__name__
+        return JSONResponse(out)
 
     async def list_sessions(_req: Request) -> JSONResponse:
         return JSONResponse({"sessions": sessions.list_sessions(), "count": sessions.active_count()})
@@ -602,6 +622,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
+            Route("/v1/agent_models", agent_models, methods=["GET"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),
             Route("/v1/sessions/{session_id}", delete_session, methods=["DELETE"]),
             Route("/v1/context", context_stats, methods=["GET"]),

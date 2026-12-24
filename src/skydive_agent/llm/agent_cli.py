@@ -1,0 +1,697 @@
+"""Plan with a subscription instead of an API key: Codex, Claude Code or Antigravity.
+
+Each provider runs the command line tool the user already installed and signed in to, and speaks its own
+long-lived protocol (`codex app-server`, Claude Code's stream-json, `agy acp`). MiniSkydive never reads
+their credentials. The tools' own shell, files, web and MCP servers stay off: the model only writes
+MiniSkydive's command lines or its reflection JSON.
+
+There are two lanes with a thread each: "fast" (acts) and "smart" (checks and plans), usually on different
+models. A thread remembers what it was sent, so a turn sends only the messages it has not seen yet. When a
+thread grows past its token limit, a new one starts from the text so far and the newest pictures.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+from contextlib import suppress
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+from ..config import LLMConfig
+from .client import LLMCallResult, UnifiedDualModeLLM
+
+DEFAULTS = {
+    "codex": ("gpt-6.1-terra", "gpt-6.3-astra"),
+    "claude_code": ("claude-sonnet-5-6", "claude-opus-5-6"),
+    "antigravity": ("gemini-helium-low", "gemini-helium-medium"),
+}
+BINARIES = {"codex": "codex", "claude_code": "claude", "antigravity": "agy"}
+SIGN_IN = {"codex": "codex login", "claude_code": "claude auth login", "antigravity": "agy login"}
+ROTATE_TOKENS = {"fast": 45_000, "smart": 120_000}
+CARRY_CHARS = 24_000
+CARRY_IMAGES = 2
+TURN_TIMEOUT_S = 90.0
+LINE_LIMIT = 32 * 1024 * 1024
+
+_NO_TOOLS = (
+    "\n\nYou run inside MiniSkydive. Do not use any tool, file, shell or web access of your own. Your reply text "
+    "is the only output: the command lines or the JSON the current [MODE] asks for, and nothing else."
+)
+_ARCHIVED = re.compile(r"\n\[archived img seq=[^\]]*\]")
+_ENV_KEEP = {
+    "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "TERM", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY",
+    "https_proxy", "http_proxy", "no_proxy", "all_proxy", "__CF_USER_TEXT_ENCODING",
+}
+_CODEX_OFF = (
+    "shell_tool", "unified_exec", "apps", "plugins", "browser_use", "browser_use_external", "computer_use",
+    "in_app_browser", "image_generation", "view_image", "multi_agent", "multi_agent_v2", "memories", "hooks",
+    "goals", "sleep_tool", "tool_suggest", "web_search_request", "web_search_cached", "standalone_web_search",
+    "skill_mcp_dependency_install", "request_permissions_tool",
+)
+
+
+class AgentError(RuntimeError):
+    """Something the user can act on; the message is shown in the app."""
+
+
+def is_agent(dialect: str) -> bool:
+    return (dialect or "").strip().lower() in DEFAULTS
+
+
+def _bin_dirs() -> list[str]:
+    home = Path.home()
+    return [str(home / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+
+def find_binary(provider: str) -> str:
+    exe = shutil.which(BINARIES[provider], path=os.pathsep.join(_bin_dirs()))
+    if not exe:
+        raise AgentError(f"{BINARIES[provider]} is not installed. Install it, then run: {SIGN_IN[provider]}")
+    return exe
+
+
+def child_env() -> dict[str, str]:
+    """No API keys: the tools must use the user's own sign-in, and the app's tokens are not theirs to see."""
+    env = {k: v for k, v in os.environ.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    env["PATH"] = os.pathsep.join(_bin_dirs())
+    return env
+
+
+async def _output(*argv: str, timeout: float = 20) -> str:
+    p = await asyncio.create_subprocess_exec(
+        *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL, env=child_env(), cwd=str(Path.home()),
+    )
+    try:
+        async with asyncio.timeout(timeout):
+            out, _ = await p.communicate()
+    except TimeoutError:
+        with suppress(ProcessLookupError):
+            p.kill()
+        raise AgentError(f"{Path(argv[0]).name} did not answer in {timeout:.0f} s") from None
+    if p.returncode:
+        raise AgentError(f"`{Path(argv[0]).name} {' '.join(argv[1:3])}` failed")
+    return out.decode("utf-8", "replace")
+
+
+async def list_models(provider: str) -> list[str]:
+    """Models the signed-in account offers, for the pickers in Settings."""
+    exe = find_binary(provider)
+    if provider == "codex":
+        data = json.loads(await _output(exe, "debug", "models"))
+        return [m["slug"] for m in data.get("models", []) if m.get("visibility") == "list"]
+    if provider == "antigravity":
+        rows = (line.split("\t")[0].strip() for line in (await _output(exe, "models")).splitlines() if "\t" in line)
+        return [m for m in rows if "orchestrator" not in m]
+    status = json.loads(await _output(exe, "auth", "status"))
+    if not status.get("loggedIn"):
+        raise AgentError("Claude Code is not signed in. Run: claude auth login")
+    return ["claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2"]
+
+
+# ------------------------------------------------------------------ conversation -> what a thread has not seen
+def _split(msg: dict[str, Any]) -> tuple[str, list[str]]:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content, []
+    text, images = [], []
+    for part in content or []:
+        if part.get("type") == "text":
+            text.append(part["text"])
+        elif part.get("type") == "image_url":
+            images.append(part["image_url"]["url"])
+    return "\n".join(text), images
+
+
+def _key(*parts: str) -> str:
+    return hashlib.sha256("\0".join(_ARCHIVED.sub("", p).strip() for p in parts).encode()).hexdigest()
+
+
+class Seen:
+    """What one thread was already told, and what it answered itself."""
+
+    def __init__(self) -> None:
+        self.keys: set[str] = set()
+
+    def delta(self, messages: list[dict[str, Any]], *, fresh: bool) -> tuple[list[tuple[str, list[str]]], set[str]]:
+        rows: list[tuple[str, str, list[str]]] = []
+        user, keys = "", set()
+        for msg in messages:
+            if msg.get("role") == "system":
+                continue
+            text, images = _split(msg)
+            if msg.get("role") == "user":
+                user = key = _key(text)
+            else:
+                key = _key(user, text)
+            if key in self.keys:
+                continue
+            keys.add(key)
+            rows.append((msg["role"], text, images))
+        keep_images = CARRY_IMAGES if fresh else 4
+        newest = max((i for i, r in enumerate(rows) if r[0] == "user"), default=-1)
+        out: list[tuple[str, list[str]]] = []
+        chars = 0
+        for i in range(len(rows) - 1, -1, -1):
+            role, text, images = rows[i]
+            if i != newest:  # the current request always goes out in full
+                if chars + len(text) > CARRY_CHARS:
+                    break
+                keep = images[-keep_images:] if keep_images > 0 else []
+            else:
+                keep = images
+            keep_images -= len(keep)
+            chars += len(text)
+            if role != "user":
+                text = f"[Already answered and carried out]\n{text}"
+            out.append((text, keep))
+        return out[::-1], keys
+
+    def answered(self, messages: list[dict[str, Any]], reply: str) -> None:
+        self.keys.add(_key(_key(_split(messages[-1])[0]), reply))
+
+
+# ------------------------------------------------------------------ one child process, JSON lines both ways
+class Child:
+    def __init__(self, argv: list[str], cwd: str):
+        self.argv, self.cwd = argv, cwd
+        self.proc: asyncio.subprocess.Process | None = None
+        self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._next = 0
+        self._tasks: list[asyncio.Task[None]] = []
+        self._err: list[str] = []
+        self.closed = False
+
+    async def start(self) -> None:
+        self.proc = await asyncio.create_subprocess_exec(
+            *self.argv, cwd=self.cwd, env=child_env(), limit=LINE_LIMIT, start_new_session=True,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        self._tasks = [asyncio.create_task(self._read()), asyncio.create_task(self._read_err())]
+
+    async def _read_err(self) -> None:
+        assert self.proc and self.proc.stderr
+        while line := await self.proc.stderr.readline():
+            self._err = [*self._err[-4:], line.decode("utf-8", "replace").strip()]
+
+    async def _read(self) -> None:
+        assert self.proc and self.proc.stdout
+        try:
+            while line := await self.proc.stdout.readline():
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if "method" not in msg and msg.get("id") in self._pending:
+                    fut = self._pending.pop(msg["id"])
+                    if not fut.done():
+                        fut.set_result(msg)
+                else:
+                    self.queue.put_nowait(msg)
+        finally:
+            self.closed = True
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(AgentError(self.gone()))
+            self._pending.clear()
+            self.queue.put_nowait(None)
+
+    def gone(self) -> str:
+        tail = " | ".join(self._err[-2:])[-240:]
+        return f"{Path(self.argv[0]).name} stopped" + (f": {tail}" if tail else "")
+
+    async def send(self, msg: dict[str, Any]) -> None:
+        if self.closed or not self.proc or not self.proc.stdin:
+            raise AgentError(self.gone())
+        try:
+            self.proc.stdin.write(json.dumps(msg, separators=(",", ":")).encode() + b"\n")
+            await self.proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise AgentError(self.gone()) from exc
+
+    async def call(self, method: str, params: dict[str, Any]) -> asyncio.Future[dict[str, Any]]:
+        """Send a JSON-RPC request; the future holds the whole answer."""
+        self._next += 1
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[self._next] = fut
+        await self.send({"jsonrpc": "2.0", "id": self._next, "method": method, "params": params})
+        return fut
+
+    async def request(self, method: str, params: dict[str, Any], timeout: float = 45) -> dict[str, Any]:
+        fut = await self.call(method, params)
+        try:
+            async with asyncio.timeout(timeout):
+                return self.result(method, await fut)
+        except TimeoutError:
+            raise AgentError(f"{Path(self.argv[0]).name} did not answer {method} in {timeout:.0f} s") from None
+
+    def result(self, method: str, msg: dict[str, Any]) -> dict[str, Any]:
+        if err := msg.get("error"):
+            text = str(err.get("message") if isinstance(err, dict) else err)
+            raise AgentError(f"{Path(self.argv[0]).name} {method}: {text[:240]}")
+        return msg.get("result") or {}
+
+    async def close(self) -> None:
+        self.closed = True
+        p = self.proc
+        if p and p.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                p.stdin.close()  # type: ignore[union-attr]
+            try:
+                async with asyncio.timeout(1.5):
+                    await p.wait()
+            except TimeoutError:
+                with suppress(ProcessLookupError):
+                    p.kill()
+                await p.wait()
+        for t in self._tasks:
+            t.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+
+# ------------------------------------------------------------------ lanes
+class Lane:
+    """One thread with one model. Subclasses speak a tool's protocol."""
+
+    def __init__(self, provider: str, name: str, model: str, effort: str):
+        self.provider, self.name, self.model, self.effort = provider, name, model, effort
+        self.child: Child | None = None
+        self.seen = Seen()
+        self.system = ""
+        self.tokens = 0
+        self.cached = 0
+        self.output = 0
+        self.threads = 0
+        self._busy = False  # a turn is running in the thread
+        self._lock = asyncio.Lock()
+        self._dir: tempfile.TemporaryDirectory[str] | None = None
+
+    # Protocol hooks
+    def argv(self, exe: str) -> list[str]:
+        raise NotImplementedError
+
+    async def open(self) -> None:
+        """Handshake and new thread, on a freshly started child."""
+
+    async def begin(self, parts: list[tuple[str, list[str]]]) -> None:
+        raise NotImplementedError
+
+    def read(self) -> AsyncIterator[str]:
+        """Text of the running turn. Returns when the turn ended by itself."""
+        raise NotImplementedError
+
+    async def interrupt(self) -> None:
+        """Ask the tool to stop the running turn; `read` then ends."""
+        raise NotImplementedError
+
+    async def close(self) -> None:
+        child, self.child = self.child, None
+        folder, self._dir = self._dir, None
+        self._busy = False
+        self.seen = Seen()
+        self.tokens = 0
+        if child:
+            await child.close()
+        if folder:
+            folder.cleanup()
+
+    async def _ensure(self, system: str) -> bool:
+        if self._busy:  # the last turn was dropped (new speech, Esc): stop it before the next one
+            try:
+                async with asyncio.timeout(4):
+                    await self.interrupt()
+                    async for _ in self.read():
+                        pass
+                self._busy = False
+            except (TimeoutError, AgentError):
+                await self.close()
+        if self.child and (self.child.closed or system != self.system or self.tokens > ROTATE_TOKENS[self.name]):
+            await self.close()
+        if self.child:
+            return False
+        self.system = system
+        exe = find_binary(self.provider)
+        self._dir = tempfile.TemporaryDirectory(prefix="miniskydive-")
+        self.child = Child(await self.prepare(exe), self._dir.name)
+        self.threads += 1
+        try:
+            await self.child.start()
+            await self.open()
+        except BaseException:
+            await self.close()
+            raise
+        return True
+
+    async def prepare(self, exe: str) -> list[str]:
+        return self.argv(exe)
+
+    async def warm(self, system: str) -> None:
+        async with self._lock:
+            await self._ensure(system)
+
+    async def turn(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        system = _split(messages[0])[0] if messages and messages[0].get("role") == "system" else ""
+        async with self._lock:
+            fresh = await self._ensure(system + _NO_TOOLS)
+            parts, keys = self.seen.delta(messages, fresh=fresh)
+            reply: list[str] = []
+            self._busy = True
+            try:
+                await self.begin(parts)
+                self.seen.keys |= keys
+                async for text in self.read():
+                    reply.append(text)
+                    yield text
+                self._busy = False
+                self.seen.answered(messages, "".join(reply))
+            except AgentError:
+                await self.close()  # the next turn starts a clean thread
+                raise
+
+
+def _data_url(url: str) -> tuple[str, str]:
+    head, data = url.split(",", 1)
+    return head[5:].split(";")[0], data
+
+
+class CodexLane(Lane):
+    _flags: list[str] | None = None  # what to turn off, the same for every process of this run
+    thread = turn_id = ""
+
+    async def prepare(self, exe: str) -> list[str]:
+        if CodexLane._flags is None:
+            have = {line.split()[0] for line in (await _output(exe, "features", "list")).splitlines() if line.strip()}
+            if "shell_tool" not in have:
+                raise AgentError("This Codex cannot turn its shell off. Update Codex and try again.")
+            off = [x for f in _CODEX_OFF if f in have for x in ("--disable", f)]
+            servers = json.loads(await _output(exe, *off, "mcp", "list", "--json"))
+            CodexLane._flags = [*off, "-c", 'web_search="disabled"', "-c", "notify=[]"]
+            for s in servers:
+                CodexLane._flags += ["-c", f"mcp_servers.{s['name']}.enabled=false"]
+        return [exe, "app-server", *CodexLane._flags]
+
+    async def open(self) -> None:
+        c = self.child
+        assert c
+        await c.request("initialize", {
+            "clientInfo": {"name": "miniskydive", "title": "MiniSkydive", "version": "0.2"},
+            "capabilities": {"experimentalApi": True},
+        })
+        await c.send({"method": "initialized"})
+        if not (await c.request("account/read", {})).get("account"):
+            raise AgentError("Codex is not signed in. Run: codex login")
+        params: dict[str, Any] = {
+            "model": self.model, "baseInstructions": self.system, "sandbox": "read-only", "approvalPolicy": "never",
+            "ephemeral": True, "cwd": c.cwd, "config": {"web_search": "disabled"}, "serviceName": "miniskydive",
+        }
+        if self.name == "fast":
+            params["serviceTier"] = "priority"
+        self.thread = (await c.request("thread/start", params))["thread"]["id"]
+
+    async def begin(self, parts: list[tuple[str, list[str]]]) -> None:
+        items: list[dict[str, Any]] = []
+        for text, images in parts:
+            items += [{"type": "image", "url": u} for u in images]
+            items.append({"type": "text", "text": text, "text_elements": []})
+        params: dict[str, Any] = {"threadId": self.thread, "input": items, "effort": self.effort}
+        if self.name == "fast":
+            params["serviceTier"] = "priority"
+        assert self.child
+        self.turn_id = ""
+        self.turn_id = (await self.child.request("turn/start", params))["turn"]["id"]
+
+    async def read(self) -> AsyncIterator[str]:
+        c = self.child
+        assert c
+        item, wrote = None, False
+        while True:
+            msg = await c.queue.get()
+            if msg is None:
+                raise AgentError(c.gone())
+            p, method = msg.get("params") or {}, msg.get("method")
+            if "id" in msg:
+                await c.send({"id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
+            elif method == "item/agentMessage/delta":
+                if item not in (None, p.get("itemId")) and wrote:
+                    yield "\n"
+                item, wrote = p.get("itemId"), True
+                yield str(p.get("delta") or "")
+            elif method == "thread/tokenUsage/updated":
+                last = (p.get("tokenUsage") or {}).get("last") or {}
+                self.tokens = last.get("inputTokens") or self.tokens
+                self.cached = last.get("cachedInputTokens") or 0
+                self.output = last.get("outputTokens") or 0
+            elif method == "error":
+                if not p.get("willRetry") or wrote:  # a retry would write lines that already ran
+                    raise AgentError(f"Codex: {str((p.get('error') or {}).get('message'))[:240]}")
+            elif method == "turn/completed":
+                t = p.get("turn") or {}
+                if self.turn_id and t.get("id") != self.turn_id:
+                    continue
+                if t.get("status") == "failed":
+                    raise AgentError(f"Codex: {str((t.get('error') or {}).get('message'))[:240]}")
+                return
+
+    async def interrupt(self) -> None:
+        assert self.child
+        if not self.turn_id:
+            raise AgentError("no turn id")
+        with suppress(AgentError):  # it may have ended in between; its last message is still in the queue
+            await self.child.request("turn/interrupt", {"threadId": self.thread, "turnId": self.turn_id}, timeout=3)
+
+
+class ClaudeLane(Lane):
+    _stops = 0
+
+    def argv(self, exe: str) -> list[str]:
+        return [
+            exe, "-p", "--restricted", "--strict-mcp-config", "--tools", "", "--no-session-persistence",
+            "--model", self.model, "--effort", self.effort, "--system-prompt", self.system,
+            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        ]
+
+    async def begin(self, parts: list[tuple[str, list[str]]]) -> None:
+        content: list[dict[str, Any]] = []
+        for text, images in parts:
+            for url in images:
+                mime, data = _data_url(url)
+                content.append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
+            content.append({"type": "text", "text": text})
+        assert self.child
+        await self.child.send({"type": "user", "message": {"role": "user", "content": content}})
+
+    async def read(self) -> AsyncIterator[str]:
+        c = self.child
+        assert c
+        wrote = False
+        while True:
+            msg = await c.queue.get()
+            if msg is None:
+                raise AgentError(c.gone())
+            kind = msg.get("type")
+            if kind == "stream_event":
+                ev = msg.get("event") or {}
+                if ev.get("type") == "message_start":
+                    if wrote:  # a retry would write lines that already ran
+                        raise AgentError("Claude Code restarted its reply")
+                    use = (ev.get("message") or {}).get("usage") or {}
+                    self.cached = use.get("cache_read_input_tokens") or 0
+                    self.tokens = (use.get("input_tokens") or 0) + self.cached + (use.get("cache_creation_input_tokens") or 0)
+                delta = ev.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    wrote = True
+                    yield delta["text"]
+            elif kind == "result":
+                self.output = (msg.get("usage") or {}).get("output_tokens") or 0
+                if self._stopping:
+                    self._stopping = False
+                    return
+                if msg.get("is_error"):
+                    raise AgentError(f"Claude Code: {str(msg.get('result') or msg.get('subtype'))[:240]}")
+                return
+
+    _stopping = False
+
+    async def interrupt(self) -> None:
+        assert self.child
+        self._stops += 1
+        self._stopping = True
+        await self.child.send({"type": "control_request", "request_id": f"stop-{self._stops}", "request": {"subtype": "interrupt"}})
+
+
+class AntigravityLane(Lane):
+    session = ""
+    _prompt: asyncio.Future[dict[str, Any]] | None = None
+
+    def argv(self, exe: str) -> list[str]:
+        return [exe, "acp", "--sandbox", "--include-default-customizations=false"]
+
+    async def open(self) -> None:
+        c = self.child
+        assert c
+        await c.request("initialize", {
+            "protocolVersion": 1,
+            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+        })
+        self.session = (await c.request("session/new", {"cwd": c.cwd, "mcpServers": []}))["sessionId"]
+        await c.request("session/set_model", {"sessionId": self.session, "modelId": self.model})
+        self._first = True
+
+    async def begin(self, parts: list[tuple[str, list[str]]]) -> None:
+        prompt: list[dict[str, Any]] = []
+        if self._first:  # ACP has no system prompt of the client's own
+            prompt.append({"type": "text", "text": self.system})
+            self._first = False
+        for text, images in parts:
+            for url in images:
+                mime, data = _data_url(url)
+                prompt.append({"type": "image", "mimeType": mime, "data": data})
+            prompt.append({"type": "text", "text": text})
+        assert self.child
+        self._prompt = await self.child.call("session/prompt", {"sessionId": self.session, "prompt": prompt})
+
+        def wake(_: Any, queue: asyncio.Queue[Any] = self.child.queue) -> None:
+            queue.put_nowait({"method": "_prompt_done"})
+
+        self._prompt.add_done_callback(wake)
+
+    async def read(self) -> AsyncIterator[str]:
+        c = self.child
+        assert c and self._prompt
+        while True:
+            msg = await c.queue.get()
+            if msg is None:
+                raise AgentError(c.gone())
+            if msg.get("method") == "_prompt_done":
+                c.result("session/prompt", self._prompt.result())
+                return
+            if "id" in msg:  # a permission question or a file request: the answer is always no
+                if msg.get("method") == "session/request_permission":
+                    await c.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"outcome": {"outcome": "cancelled"}}})
+                else:
+                    await c.send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32601, "message": "not supported"}})
+                continue
+            up = (msg.get("params") or {}).get("update") or {}
+            kind = up.get("sessionUpdate")
+            if kind == "agent_message_chunk":
+                yield str((up.get("content") or {}).get("text") or "")
+            elif kind == "usage_update":
+                self.tokens = up.get("used") or self.tokens
+            elif kind == "tool_call":
+                raise AgentError(f"Antigravity tried to use a tool of its own ({up.get('title') or up.get('kind')})")
+
+    async def interrupt(self) -> None:
+        assert self.child
+        await self.child.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.session}})
+
+
+LANES: dict[str, type[Lane]] = {"codex": CodexLane, "claude_code": ClaudeLane, "antigravity": AntigravityLane}
+
+
+# ------------------------------------------------------------------ the client the runtime uses
+class AgentAwareLLM(UnifiedDualModeLLM):
+    """The HTTP client, plus the subscription providers when `llm.dialect` names one. Switches live."""
+
+    def __init__(self, cfg: LLMConfig, **kwargs: Any):
+        super().__init__(cfg, **kwargs)
+        self._lanes: dict[str, Lane] = {}
+
+    def for_session(self, session_id: str) -> "AgentAwareLLM":
+        child = AgentAwareLLM(self.cfg, http_client=self._client, session_id=session_id)
+        child._dedup_checked = self._dedup_checked
+        child._dedup_enabled = self._dedup_enabled
+        child._fallback_active = self._fallback_active
+        return child
+
+    @property
+    def agent(self) -> str | None:
+        d = (self.cfg.dialect or "").strip().lower()
+        return d if d in DEFAULTS else None
+
+    async def _lane(self, name: str) -> Lane:
+        provider = self.agent
+        assert provider
+        fast, smart = DEFAULTS[provider]
+        if name == "fast":
+            model, effort = self.cfg.agent_fast_model or fast, self.cfg.agent_fast_effort
+        else:
+            model, effort = self.cfg.agent_smart_model or smart, self.cfg.agent_smart_effort
+        lane = self._lanes.get(name)
+        if lane and (lane.provider, lane.model, lane.effort) != (provider, model, effort):
+            await lane.close()
+            lane = None
+        if lane is None:
+            lane = self._lanes[name] = LANES[provider](provider, name, model, effort)
+        return lane
+
+    def _usage(self, lane: Lane) -> dict[str, Any]:
+        return {"prompt_tokens": lane.tokens, "completion_tokens": lane.output,
+                "prompt_tokens_details": {"cached_tokens": lane.cached}}
+
+    async def _run(self, name: str, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        lane = await self._lane(name)
+        turn = lane.turn(messages)
+        deadline = asyncio.get_running_loop().time() + TURN_TIMEOUT_S
+        try:
+            while True:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        text = await anext(turn)
+                except StopAsyncIteration:
+                    return
+                yield text
+        except TimeoutError:
+            raise AgentError(f"{lane.model} took longer than {TURN_TIMEOUT_S:.0f} s") from None
+        finally:
+            with suppress(Exception):
+                await turn.aclose()
+            self.last_usage = self._usage(lane)
+
+    async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+        if not self.agent:
+            async for text in super().stream_fast_action(messages):
+                yield text
+            return
+        self.last_usage, self.last_ttft_ms = {}, None
+        t0 = time.perf_counter()
+        async for text in self._run("fast", messages):
+            if self.last_ttft_ms is None and text:
+                self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+            yield text
+
+    async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+        if not self.agent:
+            return await super().reflect_low_thinking(messages)
+        t0 = time.perf_counter()
+        text = "".join([t async for t in self._run("smart", messages)])
+        return LLMCallResult(content=text.strip(), elapsed_ms=(time.perf_counter() - t0) * 1000.0, usage=dict(self.last_usage))
+
+    async def prefill_cache(self, messages: list[dict[str, Any]]) -> float:
+        if not self.agent:
+            return await super().prefill_cache(messages)
+        return 0.0  # the thread itself is the cache
+
+    async def detect_max_model_len(self) -> int | None:
+        return None if self.agent else await super().detect_max_model_len()
+
+    async def warm(self, system: str) -> None:
+        """Start both threads before the first request, so it does not wait for a process to boot."""
+        if self.agent:
+            for name in ("fast", "smart"):
+                await (await self._lane(name)).warm(system + _NO_TOOLS)
+
+    async def release_remote_session(self) -> None:
+        lanes, self._lanes = list(self._lanes.values()), {}
+        for lane in lanes:
+            await lane.close()
+        await super().release_remote_session()

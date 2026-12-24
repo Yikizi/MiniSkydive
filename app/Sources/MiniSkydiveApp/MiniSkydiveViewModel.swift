@@ -72,10 +72,17 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var llmDialect: String = "deepseek" // "deepseek" (HTTP VLM) | "openai_realtime" | "gemini_live"
     @Published var llmBaseURL: String = ""
     @Published var llmModel: String = ""
+    @Published var agentFastModel: String = ""
+    @Published var agentSmartModel: String = ""
+    @Published var agentModels = SkydiveSessionClient.AgentModels()
+    @Published var isLoadingAgentModels = false
+    /// Codex, Claude Code and Antigravity use the sign-in of their own command line tool, not a key.
+    static let agentProviders = ["codex", "claude_code", "antigravity"]
+    var usesAgent: Bool { Self.agentProviders.contains(llmDialect) }
     @Published var llmTokenInput: String = ""
     @Published var hasSavedLLMToken: Bool = false
 
-    @Published var asrMode: String = "local" // "local" | "http"
+    @Published var asrMode: String = "parakeet" // "parakeet" | "local" | "http"
     @Published var asrEndpoint: String = "https://api.siliconflow.cn/v1/audio/transcriptions"
     @Published var asrModel: String = "FunAudioLLM/SenseVoiceSmall"
     @Published var asrTokenInput: String = ""
@@ -113,10 +120,13 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.letModelSeeOwnWindow = defaults.bool(forKey: "ms.seeOwnWindow")
         self.routeRepliesToCaptions = defaults.bool(forKey: "ms.routeCaptions")
         self.virtualCursorEnabled = defaults.object(forKey: "ms.virtualCursor") == nil ? true : defaults.bool(forKey: "ms.virtualCursor")
-        self.llmDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
+        let dialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
+        self.llmDialect = dialect
         self.llmBaseURL = defaults.string(forKey: "ms.saved.llmBaseURL") ?? ""
         self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? ""
-        self.asrMode = defaults.string(forKey: "ms.saved.asrMode") ?? "local"
+        self.agentFastModel = defaults.string(forKey: "ms.saved.agentFast.\(dialect)") ?? ""
+        self.agentSmartModel = defaults.string(forKey: "ms.saved.agentSmart.\(dialect)") ?? ""
+        self.asrMode = defaults.string(forKey: "ms.saved.asrMode") ?? "parakeet"
         self.asrEndpoint = defaults.string(forKey: "ms.saved.asrEndpoint") ?? "https://api.siliconflow.cn/v1/audio/transcriptions"
         self.asrModel = defaults.string(forKey: "ms.saved.asrModel") ?? "FunAudioLLM/SenseVoiceSmall"
         self.hasSavedLLMToken = KeychainStore.load(account: llmKeyAccount) != nil
@@ -212,6 +222,8 @@ final class MiniSkydiveViewModel: ObservableObject {
         var env: [String: String] = [:]
         if let savedDialect = defaults.string(forKey: "ms.saved.llmDialect"), !savedDialect.isEmpty {
             env["SKYDIVE_DS_LLM_DIALECT"] = savedDialect
+            env["SKYDIVE_AGENT_FAST_MODEL"] = defaults.string(forKey: "ms.saved.agentFast.\(savedDialect)") ?? ""
+            env["SKYDIVE_AGENT_SMART_MODEL"] = defaults.string(forKey: "ms.saved.agentSmart.\(savedDialect)") ?? ""
         }
         if let savedURL = defaults.string(forKey: "ms.saved.llmBaseURL"), !savedURL.isEmpty {
             env["SKYDIVE_API_BASE_URL"] = savedURL
@@ -271,6 +283,8 @@ final class MiniSkydiveViewModel: ObservableObject {
         llmDialect = cfg.llmDialect
         llmBaseURL = cfg.llmBaseURL
         llmModel = cfg.llmModel
+        agentFastModel = cfg.agentFastModel
+        agentSmartModel = cfg.agentSmartModel
         hasSavedLLMToken = cfg.llmHasToken || (KeychainStore.load(account: llmKeyAccount) != nil)
         virtualCursorEnabled = cfg.virtualCursor
         asrMode = cfg.asrMode
@@ -376,6 +390,8 @@ final class MiniSkydiveViewModel: ObservableObject {
                 llmDialect: llmDialect,
                 llmBaseURL: llmBaseURL,
                 llmModel: llmModel,
+                agentFastModel: agentFastModel,
+                agentSmartModel: agentSmartModel,
                 llmToken: effectiveLLMTok,
                 clearLLMToken: clearLLMToken,
                 virtualCursor: virtualCursorEnabled,
@@ -391,6 +407,8 @@ final class MiniSkydiveViewModel: ObservableObject {
                 self.llmDialect = updated.llmDialect
                 self.llmBaseURL = updated.llmBaseURL
                 self.llmModel = updated.llmModel
+                self.agentFastModel = updated.agentFastModel
+                self.agentSmartModel = updated.agentSmartModel
                 self.virtualCursorEnabled = updated.virtualCursor
                 self.asrMode = updated.asrMode
                 self.asrEndpoint = updated.asrEndpoint
@@ -398,6 +416,8 @@ final class MiniSkydiveViewModel: ObservableObject {
                 self.hasSavedLLMToken = updated.llmHasToken
                 self.hasSavedASRToken = updated.asrHasToken
                 self.defaults.set(updated.llmDialect, forKey: "ms.saved.llmDialect")
+                self.defaults.set(updated.agentFastModel, forKey: "ms.saved.agentFast.\(updated.llmDialect)")
+                self.defaults.set(updated.agentSmartModel, forKey: "ms.saved.agentSmart.\(updated.llmDialect)")
                 self.defaults.set(updated.llmBaseURL, forKey: "ms.saved.llmBaseURL")
                 self.defaults.set(updated.llmModel, forKey: "ms.saved.llmModel")
                 self.defaults.set(updated.asrMode, forKey: "ms.saved.asrMode")
@@ -407,6 +427,26 @@ final class MiniSkydiveViewModel: ObservableObject {
             case .failure(let err):
                 self.configBanner = "Save failed: \(err.localizedDescription)"
             }
+        }
+    }
+
+    /// Called when the provider picker changes: bring back that provider's models and fetch its list.
+    func providerChanged() {
+        agentFastModel = defaults.string(forKey: "ms.saved.agentFast.\(llmDialect)") ?? ""
+        agentSmartModel = defaults.string(forKey: "ms.saved.agentSmart.\(llmDialect)") ?? ""
+        loadAgentModels()
+    }
+
+    func loadAgentModels() {
+        agentModels = .init()
+        guard usesAgent else { return }
+        let provider = llmDialect
+        isLoadingAgentModels = true
+        Task {
+            let found = await SkydiveSessionClient.fetchAgentModels(wsURL: parsedWSURL, provider: provider)
+            guard provider == self.llmDialect else { return }
+            self.agentModels = found
+            self.isLoadingAgentModels = false
         }
     }
 

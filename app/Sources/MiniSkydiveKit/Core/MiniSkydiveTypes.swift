@@ -236,6 +236,8 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
     public var llmDialect: String
     public var llmBaseURL: String
     public var llmModel: String
+    public var agentFastModel: String
+    public var agentSmartModel: String
     public var llmHasToken: Bool
     public var virtualCursor: Bool
     public var asrMode: String
@@ -249,6 +251,8 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         llmDialect: String = "deepseek",
         llmBaseURL: String = "",
         llmModel: String = "",
+        agentFastModel: String = "",
+        agentSmartModel: String = "",
         llmHasToken: Bool = false,
         virtualCursor: Bool = true,
         asrMode: String = "local",
@@ -261,6 +265,8 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         self.llmDialect = llmDialect
         self.llmBaseURL = llmBaseURL
         self.llmModel = llmModel
+        self.agentFastModel = agentFastModel
+        self.agentSmartModel = agentSmartModel
         self.llmHasToken = llmHasToken
         self.virtualCursor = virtualCursor
         self.asrMode = asrMode

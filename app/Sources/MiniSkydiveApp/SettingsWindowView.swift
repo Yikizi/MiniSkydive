@@ -55,44 +55,48 @@ struct SettingsWindowView: View {
         .frame(width: 680, height: 500)
         .onAppear {
             vm.refreshPermissions()
-            Task { await vm.syncConfigFromBackend() }
+            Task { await vm.syncConfigFromBackend(); vm.loadAgentModels() }
         }
     }
 
     private var apiTab: some View {
         Form {
             Section("Vision Reasoning LLM & Realtime API") {
-                Picker("Protocol", selection: $vm.llmDialect) {
-                    Text("HTTP VLM").tag("deepseek")
-                    Text("OpenAI Realtime").tag("openai_realtime")
-                    Text("Gemini Live").tag("gemini_live")
-                }
-                .pickerStyle(.segmented)
-                TextField(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
-                    .font(.system(.body, design: .monospaced))
-                TextField(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
-                    .font(.system(.body, design: .monospaced))
-                HStack {
-                    SecureField(
-                        vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
-                        text: $vm.llmTokenInput
-                    )
-                    .font(.system(.body, design: .monospaced))
-                    if vm.hasSavedLLMToken {
-                        Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                ProviderPicker(vm: vm)
+                if vm.usesAgent {
+                    AgentModelPicker(vm: vm, title: "Fast model (acts)", smart: false)
+                    AgentModelPicker(vm: vm, title: "Smart model (checks, plans)", smart: true)
+                    AgentStatusLine(vm: vm).font(.callout)
+                } else {
+                    TextField(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
+                        .font(.system(.body, design: .monospaced))
+                    TextField(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
+                        .font(.system(.body, design: .monospaced))
+                    HStack {
+                        SecureField(
+                            vm.hasSavedLLMToken ? "Saved (enter to replace)" : "API Key (sk-...)",
+                            text: $vm.llmTokenInput
+                        )
+                        .font(.system(.body, design: .monospaced))
+                        if vm.hasSavedLLMToken {
+                            Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                        }
                     }
                 }
             }
 
             Section("Speech Recognition") {
                 Picker("Engine", selection: $vm.asrMode) {
-                    Text("Local").tag("local")
+                    Text("Parakeet").tag("parakeet")
+                    Text("SenseVoice").tag("local")
                     Text("Custom API").tag("http")
                 }
                 .pickerStyle(.segmented)
 
-                if vm.asrMode == "local" {
-                    Text("On-device speech recognition — works offline with no API key required.")
+                if vm.asrMode != "http" {
+                    Text(vm.asrMode == "parakeet"
+                        ? "On the Neural Engine: 25 European languages, Estonian included, and light on the CPU."
+                        : "On the CPU: Chinese, English, Japanese, Korean and Cantonese.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {

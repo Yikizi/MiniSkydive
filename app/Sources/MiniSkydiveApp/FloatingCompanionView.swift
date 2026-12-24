@@ -542,7 +542,7 @@ struct FloatingCompanionView: View {
     private var apiDrawerCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("OPEN API CONFIGURATION")
+                Text("MODEL & SPEECH")
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(MSDesign.indigo)
                 Spacer()
@@ -560,33 +560,50 @@ struct FloatingCompanionView: View {
                 .padding(.leading, 4)
             }
 
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
-                GridRow {
-                    Text("LLM URL").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                    TextField("https://api.example.com/v1", text: $vm.llmBaseURL)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11.5, design: .monospaced))
+            HStack(spacing: 10) {
+                ProviderPicker(vm: vm).labelsHidden().frame(width: 170)
+                if vm.usesAgent { AgentStatusLine(vm: vm).font(.system(size: 11)).lineLimit(1) }
+                Spacer(minLength: 0)
+            }
+            .controlSize(.small)
+            .onAppear { vm.loadAgentModels() }
+
+            if vm.usesAgent {
+                VStack(alignment: .leading, spacing: 6) {
+                    AgentModelPicker(vm: vm, title: "Fast", smart: false)
+                    AgentModelPicker(vm: vm, title: "Smart", smart: true)
                 }
-                GridRow {
-                    Text("Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                    TextField("your-vision-model", text: $vm.llmModel)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11.5, design: .monospaced))
-                }
-                GridRow {
-                    Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                    HStack(spacing: 6) {
-                        SecureField(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-...", text: $vm.llmTokenInput)
+                .controlSize(.small)
+                .font(.system(size: 11.5))
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
+                    GridRow {
+                        Text("LLM URL").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        TextField("https://api.example.com/v1", text: $vm.llmBaseURL)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
-                        if vm.hasSavedLLMToken {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(MSDesign.emerald)
-                            Button("Clear") { vm.applyConfig(clearLLMToken: true) }
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                                .buttonStyle(.plain)
+                    }
+                    GridRow {
+                        Text("Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        TextField("your-vision-model", text: $vm.llmModel)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11.5, design: .monospaced))
+                    }
+                    GridRow {
+                        Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            SecureField(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-...", text: $vm.llmTokenInput)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                            if vm.hasSavedLLMToken {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(MSDesign.emerald)
+                                Button("Clear") { vm.applyConfig(clearLLMToken: true) }
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .buttonStyle(.plain)
+                            }
                         }
                     }
                 }
@@ -600,16 +617,17 @@ struct FloatingCompanionView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Picker("", selection: $vm.asrMode) {
-                    Text("Built-in Local").tag("local")
-                    Text("Remote API").tag("http")
+                    Text("Parakeet").tag("parakeet")
+                    Text("SenseVoice").tag("local")
+                    Text("API").tag("http")
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 196)
+                .frame(width: 236)
             }
 
-            if vm.asrMode == "local" {
+            if vm.asrMode != "http" {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform.circle.fill")
                         .font(.system(size: 12))

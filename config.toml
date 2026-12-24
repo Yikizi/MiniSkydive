@@ -20,6 +20,9 @@ action_max_tokens = 768
 reflect_max_tokens = 6144
 reflect_reasoning_effort = "low"
 
+# Subscription providers, no API key: dialect = "codex" | "claude_code" | "antigravity"
+# agent_fast_model acts, agent_smart_model checks and plans; empty = the provider's default.
+
 [context]
 max_tokens = 131072  # 128K window (auto-clamps to server max_model_len if smaller)
 reserve_output_tokens = 4096
@@ -34,7 +37,7 @@ keep_initial_frame = false
 compact_evicted_summary = true
 prefill_on_rollover = true
 image_token_estimate = 900
-runs_dir = "runs"
+runs_dir = "~/Library/Application Support/Skydive-Agent/runs"
 
 [vad]
 # Runs locally on CPU via Silero ONNX (no GPU needed); only detected speech WAV is sent to ASR
@@ -44,15 +47,17 @@ frame_ms = 30
 speech_dbfs = -50.0
 silero_threshold = 0.50
 start_ms = 90
-hangover_ms = 300
+pre_roll_ms = 256  # the first syllable used to be cut off
+hangover_ms = 500  # 300 split sentences at every breath
 streaming_partial = true
 partial_min_ms = 300
-partial_interval_ms = 250
+partial_interval_ms = 350
 
 [asr]
 # Built-in on-device SenseVoice-Small int8 (`local`, ~20ms streaming, zero API key needed)
 # Switch to `http` (or toggle in App UI) anytime to use a remote OpenAI-compatible ASR API with its own key.
-mode = "local"  # local | http | ws | auto | mock
+# `parakeet`: Parakeet v3 on the Apple Neural Engine (25 languages incl. Estonian), about a fifth of the CPU.
+mode = "parakeet"  # parakeet | local | http | ws | auto | mock
 endpoint = "https://api.siliconflow.cn/v1/audio/transcriptions"
 model = "FunAudioLLM/SenseVoiceSmall"
 api_key_env = "SKYDIVE_ASR_TOKEN"

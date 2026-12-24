@@ -47,6 +47,7 @@ MODES = {"dry-run", "background", "drive"}
 _VOICE_FILLERS = {
     "嗯", "啊", "呃", "哦", "唉", "喂", "うん", "ん", "あ",
     "uh", "um", "hm", "hmm", "ah", "oh", "okay", "ok", "yeah", "yep", "yes", "no", "can", "too", "p", "a", "i",
+    "ee", "õõ", "öö", "mhm", "mm", "noh", "ahah",
 }
 _INCOMPLETE_PARTIAL_PREFIXES = {
     "你好", "你好帮", "你好帮我", "你好帮我把", "你好请", "你好请帮我",
@@ -55,7 +56,12 @@ _INCOMPLETE_PARTIAL_PREFIXES = {
 _CJK_OR_LATIN_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
 
 
-def _is_voice_filler(text: str) -> bool:
+_SHORT_ANSWERS = {"yes", "yep", "yeah", "no", "ok", "okay", "jah", "ei", "jaa"}
+
+
+def _is_voice_filler(text: str, *, answering: bool = False) -> bool:
+    if answering and text.strip("。，！？,.!?…~～、 ").lower() in _SHORT_ANSWERS:
+        return False
     cleaned = text.strip().strip("。，！？,.!?…~～、 ")
     if not cleaned:
         return True
@@ -348,6 +354,7 @@ class _SkydiveWireExecutor:
             if text:
                 print(f"[SAY] {text}", flush=True)
                 self._session.mark_fast_said()
+                self._session.asked_at = time.monotonic() if text.rstrip().endswith("?") else -1e9
                 await self._session.emit("say", text=text)
                 self._session.append_task_note(text)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
@@ -598,6 +605,7 @@ class SkydiveAppSession:
         self._step_fast_said: bool = False
         self._has_emitted_ink: bool = False
         self._utterance_emitted_ink: bool = False
+        self.asked_at: float = -1e9  # when the agent last ended with a question; then a bare "yes" is an answer
         self._esc_monitor: GlobalEscMonitor | None = None
         self._realtime: RealtimeSessionBridge | None = None
 
@@ -642,6 +650,8 @@ class SkydiveAppSession:
         return resolve_realtime_provider(self.runtime.cfg.llm) is not None
 
     async def notify_config_updated(self) -> None:
+        if hasattr(self.runtime.llm, "warm"):
+            self._warm_task = asyncio.create_task(self._warm_llm())
         if self._realtime is not None:
             await self._realtime.on_config_updated()
 
@@ -1140,7 +1150,7 @@ class SkydiveAppSession:
                     return
                 transcript = asr_ev.text.strip()
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
-                if transcript and not _is_voice_filler(transcript):
+                if transcript and not _is_voice_filler(transcript, answering=time.monotonic() - self.asked_at < 25):
                     self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:
@@ -1581,6 +1591,14 @@ class SkydiveAppSession:
             except Exception:
                 await asyncio.sleep(1.0)
 
+    async def _warm_llm(self) -> None:
+        """Boot the subscription provider's threads ahead of the first request."""
+        try:
+            await self.runtime.llm.warm(self.runtime.memory.system_prompt)  # type: ignore[attr-defined]
+        except Exception as exc:
+            print(f"[LLM] Warm-up warning: {exc}", flush=True)
+            await self.emit("error", code="llm", message=str(exc)[:200])
+
     async def _prewarm_asr(self) -> None:
         try:
             await self.runtime.asr.prewarm()  # type: ignore[attr-defined]
@@ -1613,6 +1631,8 @@ class SkydiveAppSession:
 
     async def run(self) -> None:
         await self.ws.accept()
+        if hasattr(self.runtime.llm, "warm"):
+            self._warm_task = asyncio.create_task(self._warm_llm())
         if not self.base_runtime.cfg.agent.dry_run and (
             sys.platform in ("darwin", "win32") or sys.platform.startswith("linux") or self._resolved_target() == "android"
         ):

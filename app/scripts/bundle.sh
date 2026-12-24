@@ -17,7 +17,25 @@ OUT="${SKYDIVE_BUNDLE_OUT:-build}"
 
 mkdir -p "$OUT"
 stage="$(mktemp -d "$OUT/.bundle.XXXXXXXX")"
-trap 'rm -rf "$stage"' EXIT
+OLD_KEYCHAINS=""
+restore_keychains() {
+  local list=()
+  while IFS= read -r k; do [ -n "$k" ] && list+=("$k"); done <<<"$OLD_KEYCHAINS"
+  if [ ${#list[@]} -gt 0 ]; then security list-keychains -d user -s "${list[@]}"; fi
+}
+trap 'rm -rf "$stage"; restore_keychains' EXIT
+SIGN_ARGS=(--timestamp)
+if [ -z "$SIGN_ID" ]; then
+  # A fixed self-signed identity in its own keychain, so macOS permissions survive rebuilds.
+  # codesign only looks at keychains on the search list, so it is there while this script runs.
+  SIGN_KC="$HOME/Library/Keychains/miniskydive-signing.keychain-db"
+  OLD_KEYCHAINS="$(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')"
+  SIGN_ID="$(sh scripts/local-identity.sh)"
+  kcs=("$SIGN_KC")
+  while IFS= read -r k; do [ -n "$k" ] && kcs+=("$k"); done <<<"$OLD_KEYCHAINS"
+  security list-keychains -d user -s "${kcs[@]}"
+  SIGN_ARGS=(--timestamp=none --keychain "$SIGN_KC")
+fi
 build_with_swiftpm() {
   echo "==> Building MiniSkydiveApp with SwiftPM ($CONFIG, arch=$ARCH)"
   swift build -c "$CONFIG" --arch "$ARCH" --product MiniSkydiveApp &&
@@ -83,7 +101,7 @@ fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 if [ -n "$SIGN_ID" ]; then
-  codesign --force --options runtime --timestamp --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
+  codesign --force --options runtime "${SIGN_ARGS[@]}" --entitlements "Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$APP"
 else
   codesign --force --options runtime --entitlements "Resources/MiniSkydive.entitlements" --sign - "$APP"
 fi

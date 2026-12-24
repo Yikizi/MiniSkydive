@@ -62,6 +62,11 @@ class LLMConfig:
     api_key_env: str = "SKYDIVE_API_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
+    # Subscription providers (dialect "codex" | "claude_code" | "antigravity"); "" = the provider's default model
+    agent_fast_model: str = ""
+    agent_smart_model: str = ""
+    agent_fast_effort: str = "low"
+    agent_smart_effort: str = "medium"
     fallback_base_url: str = ""
     fallback_model: str = ""
     fallback_api_key_value: str = ""
@@ -119,6 +124,7 @@ class VADConfig:
     silero_threshold: float = 0.5
     silero_model_path: str = ""
     start_ms: int = 90
+    pre_roll_ms: int = 0  # audio kept from before speech is detected, so the first syllable is not cut
     hangover_ms: int = 450
     streaming_partial: bool = True
     partial_min_ms: int = 300
@@ -127,7 +133,7 @@ class VADConfig:
 
 @dataclass
 class ASRConfig:
-    mode: str = "local"  # local (built-in SenseVoice-Small int8) | http (remote OpenAI-compatible) | ws | auto | mock
+    mode: str = "local"  # parakeet (Apple Neural Engine) | local (built-in SenseVoice-Small int8) | http (remote OpenAI-compatible) | ws | auto | mock
     endpoint: str = "http://127.0.0.1:8001/v1/audio/transcriptions"
     model: str = "FunAudioLLM/SenseVoiceSmall"
     local_model_dir: str = ""
@@ -254,7 +260,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.server.host = v
     if v := os.environ.get("SKYDIVE_DS_PORT"):
         cfg.server.port = int(v)
-    if v := os.environ.get("SKYDIVE_DS_DIALECT"):
+    # The app has always sent SKYDIVE_DS_LLM_DIALECT, which nothing read: a saved protocol was lost on restart.
+    if v := (os.environ.get("SKYDIVE_DS_LLM_DIALECT") or os.environ.get("SKYDIVE_DS_DIALECT")):
         cfg.llm.dialect = v
     if v := (os.environ.get("SKYDIVE_API_BASE_URL") or os.environ.get("SKYDIVE_DS_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")):
         cfg.llm.base_url = v.rstrip("/")
@@ -267,6 +274,10 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         or os.environ.get("OPENAI_API_KEY")
     ):
         cfg.llm.api_key_value = v
+    if v := os.environ.get("SKYDIVE_AGENT_FAST_MODEL"):
+        cfg.llm.agent_fast_model = v
+    if v := os.environ.get("SKYDIVE_AGENT_SMART_MODEL"):
+        cfg.llm.agent_smart_model = v
     if v := (os.environ.get("SKYDIVE_FALLBACK_API_BASE_URL") or os.environ.get("SKYDIVE_FALLBACK_LLM_BASE_URL")):
         cfg.llm.fallback_base_url = v.rstrip("/")
     if v := (os.environ.get("SKYDIVE_FALLBACK_MODEL") or os.environ.get("SKYDIVE_FALLBACK_LLM_MODEL")):

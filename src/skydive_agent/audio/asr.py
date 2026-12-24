@@ -5,6 +5,7 @@ import asyncio
 import io
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -187,6 +188,103 @@ class LocalSenseVoiceASR:
         return None
 
 
+class ParakeetANEASR:
+    """Parakeet TDT v3 (25 European languages) on the Apple Neural Engine, through helpers/parakeet.
+
+    The same model on the CPU costs about 1.5 cores while someone speaks, because every partial decodes the
+    whole utterance again. On the Neural Engine it is a fraction of one, and the model stays out of this process.
+    """
+
+    name = "local:parakeet-v3-ane"
+
+    def __init__(self, cfg: ASRConfig):
+        self.cfg = cfg
+        self._proc: asyncio.subprocess.Process | None = None
+        self._lock = asyncio.Lock()
+        self._start: asyncio.Task[None] | None = None
+
+    @staticmethod
+    def helper() -> Path | None:
+        if env := os.environ.get("SKYDIVE_PARAKEET_HELPER"):
+            return Path(env).expanduser()
+        if sys.platform != "darwin":
+            return None
+        for parent in Path(__file__).resolve().parents:
+            exe = parent / "helpers" / "parakeet" / ".build" / "release" / "parakeet-helper"
+            if exe.is_file():
+                return exe
+        return None
+
+    async def _boot(self) -> None:
+        exe = self.helper()
+        if exe is None or not exe.is_file():
+            raise RuntimeError("Parakeet helper is not built. Run: swift build -c release --package-path helpers/parakeet")
+        t0 = time.perf_counter()
+        proc = await asyncio.create_subprocess_exec(
+            str(exe), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+        )
+        try:
+            hello = json.loads(await proc.stdout.readline() or b"{}")  # type: ignore[union-attr]
+        except BaseException:
+            proc.kill()
+            raise
+        if not hello.get("ready"):
+            raise RuntimeError(f"Parakeet did not start: {hello.get('error') or 'the helper stopped'}")
+        self._proc = proc
+        print(f"[ASR] Parakeet v3 ready on the Neural Engine in {(time.perf_counter() - t0) * 1000:.0f}ms", flush=True)
+
+    @property
+    def ready(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    async def prewarm(self) -> None:
+        """One start at a time. The first one ever downloads the model and compiles it for this Mac (a minute or two)."""
+        if self.ready:
+            return
+        if self._start is None or self._start.done():
+            self._start = asyncio.create_task(self._boot())
+        await asyncio.shield(self._start)
+
+    async def _exchange(self, pcm: bytes) -> dict[str, Any]:
+        async with self._lock:
+            p = self._proc
+            assert p and p.stdin and p.stdout
+            p.stdin.write(struct.pack("<I", len(pcm)) + pcm)
+            await p.stdin.drain()
+            line = await p.stdout.readline()
+        if not line:
+            raise RuntimeError("the Parakeet helper stopped")
+        return json.loads(line)
+
+    async def transcribe(self, pcm: bytes, rate: int) -> ASREvent:
+        t0 = time.perf_counter()
+        if rate != 16000:
+            raise ValueError(f"Parakeet needs 16 kHz audio, got {rate}")
+        pcm = pcm[: len(pcm) // 2 * 2]
+        if len(pcm) < 3200:
+            return ASREvent(text="")
+        await self.prewarm()
+        # Shielded: a cancelled partial must still read its answer, or the next one would get it.
+        out = await asyncio.shield(asyncio.ensure_future(self._exchange(pcm)))
+        if out.get("error"):
+            raise RuntimeError(f"Parakeet: {out['error']}")
+        return ASREvent(text=str(out.get("text") or "").strip(), elapsed_ms=(time.perf_counter() - t0) * 1000.0)
+
+    async def aclose(self) -> None:
+        if self._start and not self._start.done():
+            self._start.cancel()
+            await asyncio.gather(self._start, return_exceptions=True)
+        p, self._proc = self._proc, None
+        if p and p.returncode is None:
+            p.stdin.close()  # type: ignore[union-attr]
+            try:
+                async with asyncio.timeout(2):
+                    await p.wait()
+            except TimeoutError:
+                p.kill()
+                await p.wait()
+
+
 class HttpFastASR:
     def __init__(self, cfg: ASRConfig, *, http_client: httpx.AsyncClient | None = None):
         self.cfg = cfg
@@ -313,6 +411,7 @@ class DynamicASR:
         self._local = local_asr
         self._http = http_asr
         self._ws = ws_asr
+        self._parakeet: ParakeetANEASR | None = None
 
     def _effective_mode(self) -> str:
         mode = (self.cfg.mode or "local").strip().lower()
@@ -325,6 +424,8 @@ class DynamicASR:
         m = self._effective_mode()
         if m == "local":
             return "local:sensevoice-int8"
+        if m == "parakeet":
+            return ParakeetANEASR.name
         if m == "ws":
             return f"ws:{self.cfg.model}"
         if m == "mock":
@@ -333,6 +434,10 @@ class DynamicASR:
 
     def _active_backend(self) -> FastASR:
         m = self._effective_mode()
+        if m == "parakeet":
+            if self._parakeet is None:
+                self._parakeet = ParakeetANEASR(self.cfg)
+            return self._parakeet
         if m == "local":
             if self._local is None:
                 self._local = LocalSenseVoiceASR(self.cfg)
@@ -348,7 +453,7 @@ class DynamicASR:
         return self._http
 
     async def prewarm(self) -> None:
-        if self._effective_mode() == "local":
+        if self._effective_mode() in ("local", "parakeet"):
             backend = self._active_backend()
             if hasattr(backend, "prewarm"):
                 await backend.prewarm()  # type: ignore[attr-defined]
@@ -361,6 +466,8 @@ class DynamicASR:
             await self._http.aclose()
         if self._local is not None:
             await self._local.aclose()
+        if self._parakeet is not None:
+            await self._parakeet.aclose()
 
 
 class MockASR:
@@ -378,6 +485,6 @@ def make_asr(cfg: ASRConfig) -> FastASR:
     mode = cfg.mode.strip().lower()
     if mode == "mock":
         return MockASR()
-    if mode in ("local", "http", "ws", "auto"):
+    if mode in ("local", "parakeet", "http", "ws", "auto"):
         return DynamicASR(cfg)
     raise ValueError(f"unknown ASR mode: {cfg.mode!r}")

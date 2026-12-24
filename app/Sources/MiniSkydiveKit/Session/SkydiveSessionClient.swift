@@ -145,6 +145,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 llmDialect: (llm["dialect"] as? String) ?? "deepseek",
                 llmBaseURL: (llm["base_url"] as? String) ?? (obj["url"] as? String) ?? "",
                 llmModel: (llm["model"] as? String) ?? (obj["model"] as? String) ?? "",
+                agentFastModel: (llm["agent_fast_model"] as? String) ?? "",
+                agentSmartModel: (llm["agent_smart_model"] as? String) ?? "",
                 llmHasToken: (llm["has_api_key"] as? Bool) ?? (obj["has_token"] as? Bool) ?? false,
                 virtualCursor: (obj["virtual_cursor"] as? Bool) ?? true,
                 asrMode: (asr["mode"] as? String) ?? "local",
@@ -159,11 +161,44 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    public struct AgentModels: Sendable {
+        public var models: [String] = []
+        public var defaultFast = ""
+        public var defaultSmart = ""
+        public var error: String?
+
+        public init(models: [String] = [], defaultFast: String = "", defaultSmart: String = "", error: String? = nil) {
+            self.models = models
+            self.defaultFast = defaultFast
+            self.defaultSmart = defaultSmart
+            self.error = error
+        }
+    }
+
+    /// Models the signed-in Codex / Claude Code / Antigravity account offers.
+    public static func fetchAgentModels(wsURL: URL, provider: String) async -> AgentModels {
+        var comps = URLComponents(url: httpBaseURL(from: wsURL).appendingPathComponent("v1/agent_models"), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "provider", value: provider)]
+        guard let url = comps?.url,
+              let (data, _) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 25)),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return AgentModels(error: "The local engine is not running")
+        }
+        return AgentModels(
+            models: obj["models"] as? [String] ?? [],
+            defaultFast: obj["default_fast"] as? String ?? "",
+            defaultSmart: obj["default_smart"] as? String ?? "",
+            error: obj["error"] as? String
+        )
+    }
+
     public static func postRuntimeConfig(
         wsURL: URL,
         llmDialect: String = "deepseek",
         llmBaseURL: String,
         llmModel: String,
+        agentFastModel: String = "",
+        agentSmartModel: String = "",
         llmToken: String?,
         clearLLMToken: Bool,
         virtualCursor: Bool = true,
@@ -179,6 +214,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "url": llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             "model": llmModel.trimmingCharacters(in: .whitespacesAndNewlines),
             "virtual_cursor": virtualCursor,
+            "llm": ["agent_fast_model": agentFastModel, "agent_smart_model": agentSmartModel],
         ]
         if clearLLMToken {
             payload["token"] = ""
@@ -216,6 +252,8 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 llmDialect: llmDialect,
                 llmBaseURL: llmBaseURL,
                 llmModel: llmModel,
+                agentFastModel: agentFastModel,
+                agentSmartModel: agentSmartModel,
                 llmHasToken: !clearLLMToken && !(llmToken ?? "").isEmpty,
                 virtualCursor: virtualCursor,
                 asrMode: asrMode,
