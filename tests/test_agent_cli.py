@@ -172,3 +172,25 @@ def test_yes_counts_only_as_an_answer():
     assert _is_voice_filler("Yes.")
     assert not _is_voice_filler("Yes.", answering=True)
     assert _is_voice_filler("Hmm.", answering=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses links")
+def test_codex_gets_a_bare_profile_that_shares_only_the_sign_in(tmp_path, monkeypatch):
+    from skydive_agent.llm import agent_cli
+
+    monkeypatch.setattr(agent_cli.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    assert agent_cli.codex_home() is None  # not signed in with a file: leave Codex alone
+    real = tmp_path / ".codex"
+    real.mkdir()
+    (real / "auth.json").write_text("one")
+    (real / "AGENTS.md").write_text("use the other computer")
+    home = agent_cli.codex_home()
+    assert agent_cli.child_env()["CODEX_HOME"] == str(home)
+    assert not (home / "AGENTS.md").exists() and "include_instructions = false" in (home / "config.toml").read_text()
+    (home / "auth.json").write_text("renewed")
+    assert (real / "auth.json").read_text() == "renewed"
+    (home / "auth.json").unlink()
+    (home / "auth.json").write_text("stray copy")
+    agent_cli.codex_home()
+    assert (home / "auth.json").is_symlink() and (real / "auth.json").read_text() == "renewed"

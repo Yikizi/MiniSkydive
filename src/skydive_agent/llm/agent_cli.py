@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from contextlib import suppress
@@ -79,10 +80,61 @@ def find_binary(provider: str) -> str:
     return exe
 
 
+_CODEX_CONFIG = """\
+# Written by MiniSkydive: a bare Codex profile, without your AGENTS.md, skills, plugins, memories and MCP servers.
+include_permissions_instructions = false
+include_environment_context = false
+include_collaboration_mode_instructions = false
+include_apps_instructions = false
+
+[skills]
+include_instructions = false
+
+[features]
+memories = false
+multi_agent = false
+apps = false
+plugins = false
+hooks = false
+goals = false
+"""
+
+
+def codex_home() -> Path | None:
+    """A Codex home of our own that shares only the sign-in. None = use the normal one.
+
+    The sign-in is linked, not copied: Codex renews its tokens, and two copies would sign each other out. The lock
+    is linked too, so that only one of them renews at a time.
+    """
+    real = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    base = Path.home() / "Library/Application Support" if sys.platform == "darwin" else Path.home() / ".local/share"
+    home = base / "Skydive-Agent" / "codex"
+    if sys.platform == "win32" or home == real or not (real / "auth.json").is_file():
+        return None  # not signed in, or the sign-in is in the system keychain
+    try:
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for name in ("auth.json", "auth.json.lock"):
+            link, target = home / name, real / name
+            if link.is_symlink() and link.readlink() == target:
+                continue
+            if not target.exists():
+                target.touch(mode=0o600)
+            link.unlink(missing_ok=True)
+            link.symlink_to(target)
+        config = home / "config.toml"
+        if not config.is_file() or config.read_text(encoding="utf-8") != _CODEX_CONFIG:
+            config.write_text(_CODEX_CONFIG, encoding="utf-8")
+    except OSError:
+        return None
+    return home
+
+
 def child_env() -> dict[str, str]:
     """No API keys: the tools must use the user's own sign-in, and the app's tokens are not theirs to see."""
     env = {k: v for k, v in os.environ.items() if k in _ENV_KEEP or k.startswith("LC_")}
     env["PATH"] = os.pathsep.join(_bin_dirs())
+    if home := codex_home():
+        env["CODEX_HOME"] = str(home)
     return env
 
 
