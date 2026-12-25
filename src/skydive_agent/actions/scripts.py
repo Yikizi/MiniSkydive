@@ -1,0 +1,436 @@
+"""Scripts the planner runs, and the ones worth keeping.
+
+`ScriptRunner` owns every process it starts, together with that process's children. A script belongs to the
+task that started it unless it was started with `keep`; then only `stop_script`, Esc twice or quitting ends it.
+`SkillStore` keeps scripts that have worked, so they can be run again by name instead of being written again.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .bash_tool import (
+    BashExecResult,
+    check_bash_safety,
+    decode_process_output,
+    normalize_bash_command,
+    parse_bash_directive,
+)
+
+MAX_OUTPUT_BYTES = 64_000
+MAX_FOREGROUND_S = 600.0
+KILL_GRACE_S = 0.4
+_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+# ------------------------------------------------------------------ processes
+@dataclass(eq=False)
+class Script:
+    name: str
+    command: str
+    keep: bool = False
+    background: bool = False
+    limit_s: float | None = 30.0
+    skill: str = ""
+    started: float = field(default_factory=time.perf_counter)
+    proc: Any = None
+    out: bytearray = field(default_factory=bytearray)
+    err: bytearray = field(default_factory=bytearray)
+    exit_code: int | None = None
+    elapsed_ms: float = 0.0
+    timed_out: bool = False
+    stopped: bool = False
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+    watcher: asyncio.Task[None] | None = None
+    reported: bool = False
+
+    @property
+    def running(self) -> bool:
+        return not self.finished.is_set()
+
+    def result(self) -> BashExecResult:
+        err = decode_process_output(bytes(self.err))
+        if self.timed_out:
+            err = f"{err}\nCommand timed out after {self.limit_s:.1f}s".strip()
+        elif self.stopped:
+            err = f"{err}\nStopped before it finished".strip()
+        return BashExecResult(
+            command=self.command,
+            exit_code=-1 if self.exit_code is None else self.exit_code,
+            stdout=decode_process_output(bytes(self.out)),
+            stderr=err,
+            elapsed_ms=self.elapsed_ms or (time.perf_counter() - self.started) * 1000.0,
+            timed_out=self.timed_out,
+        )
+
+
+async def _pump(stream: asyncio.StreamReader, into: bytearray) -> None:
+    while chunk := await stream.read(8192):
+        into += chunk
+        if len(into) > MAX_OUTPUT_BYTES:
+            del into[: len(into) - MAX_OUTPUT_BYTES]
+
+
+def _signal_group(pid: int, sig: int) -> bool:
+    """Signal a process and its children. False when nothing is left."""
+    if sys.platform == "win32":
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=5)
+        return False
+    try:
+        os.killpg(pid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+class ScriptRunner:
+    def __init__(self) -> None:
+        self._scripts: list[Script] = []
+        self._leftover: set[int] = set()  # groups whose shell ended while a child it started did not
+
+    async def start(
+        self,
+        command: str,
+        *,
+        cwd: str | Path,
+        name: str = "",
+        keep: bool = False,
+        background: bool = False,
+        limit_s: float | None = 30.0,
+        env: dict[str, str] | None = None,
+        skill: str = "",
+    ) -> Script:
+        script = Script(name or f"script-{len(self._scripts) + 1}", command, keep, background, limit_s, skill)
+        group = {} if sys.platform == "win32" else {"start_new_session": True}
+        script.proc = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env={**os.environ, **env} if env else None,
+            **group,
+        )
+        self._scripts = [s for s in self._scripts if s.running or not s.reported][-20:]
+        self._scripts.append(script)
+        script.watcher = asyncio.create_task(self._watch(script))
+        return script
+
+    async def _watch(self, script: Script) -> None:
+        proc = script.proc
+        pumps = [
+            asyncio.create_task(_pump(proc.stdout, script.out)),
+            asyncio.create_task(_pump(proc.stderr, script.err)),
+        ]
+        ended = asyncio.gather(proc.wait(), *pumps)
+        try:
+            await asyncio.wait_for(asyncio.shield(ended), timeout=script.limit_s)
+        except TimeoutError:
+            script.timed_out = True
+            await self._kill(script)
+        finally:
+            for p in pumps:
+                p.cancel()
+            await asyncio.gather(ended, *pumps, return_exceptions=True)
+            script.exit_code = -1 if script.timed_out or script.stopped else int(proc.returncode or 0)
+            script.elapsed_ms = (time.perf_counter() - script.started) * 1000.0
+            if sys.platform != "win32" and _signal_group(proc.pid, 0):
+                self._leftover.add(proc.pid)
+            script.finished.set()
+
+    async def _kill(self, script: Script) -> None:
+        pid = script.proc.pid
+        _signal_group(pid, signal.SIGTERM)
+        deadline = time.perf_counter() + KILL_GRACE_S
+        while time.perf_counter() < deadline:
+            await asyncio.sleep(0.02)
+            if script.proc.returncode is not None and not _signal_group(pid, 0):
+                return
+        _signal_group(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+    async def wait(self, script: Script) -> BashExecResult:
+        """Wait for the script. Being cancelled here does not stop it; that is the caller's decision."""
+        await script.finished.wait()
+        script.reported = True
+        return script.result()
+
+    async def stop(self, scripts: list[Script]) -> list[str]:
+        live = [s for s in scripts if s.running]
+        for s in live:
+            s.stopped = True
+        await asyncio.gather(*(self._kill(s) for s in live))
+        for s in live:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(s.finished.wait(), timeout=1.0)
+        return [s.name for s in live]
+
+    async def stop_task(self) -> list[str]:
+        """End everything the current task started, except scripts that were explicitly kept."""
+        for pid in self._leftover:
+            _signal_group(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        self._leftover.clear()
+        return await self.stop([s for s in self._scripts if not s.keep])
+
+    async def stop_all(self) -> list[str]:
+        await self.stop_task()
+        return await self.stop(list(self._scripts))
+
+    def find(self, name: str) -> Script | None:
+        return next((s for s in reversed(self._scripts) if s.name == name), None)
+
+    def running(self) -> list[Script]:
+        return [s for s in self._scripts if s.running]
+
+    def describe(self) -> str:
+        """Background scripts the models should know about; one that has ended is mentioned once."""
+        lines = []
+        for s in self._scripts:
+            if not s.background:
+                continue
+            if s.running:
+                kind = "kept running until stopped" if s.keep else "ends with this task"
+                lines.append(f"- {s.name}: running for {time.perf_counter() - s.started:.0f}s ({kind})")
+            elif not s.reported:
+                s.reported = True
+                tail = decode_process_output(bytes(s.out or s.err)).strip()[-300:]
+                lines.append(f"- {s.name}: ended, exit_code={s.exit_code}, last output: {tail or '(none)'}")
+        return "Background scripts:\n" + "\n".join(lines) + "\n" if lines else ""
+
+
+# ------------------------------------------------------------------ skills
+@dataclass
+class Skill:
+    name: str
+    description: str
+    path: Path
+    runs: int = 0
+    ok: int = 0
+    last_ms: float = 0.0
+
+
+class SkillStore:
+    """One folder per skill: `script.sh`, `skill.json`, and earlier versions of the script."""
+
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+
+    def _load(self, folder: Path) -> Skill | None:
+        try:
+            d = json.loads((folder / "skill.json").read_text(encoding="utf-8"))
+            script = folder / "script.sh"
+            if not script.is_file():
+                return None
+            return Skill(folder.name, str(d["description"]), script, int(d["runs"]), int(d["ok"]), float(d["last_ms"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _write(self, s: Skill) -> None:
+        data = {"description": s.description, "runs": s.runs, "ok": s.ok, "last_ms": round(s.last_ms, 1)}
+        tmp = s.path.with_name("skill.json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(s.path.with_name("skill.json"))
+
+    def all(self) -> list[Skill]:
+        if not self.root.is_dir():
+            return []
+        found = [self._load(d) for d in sorted(self.root.iterdir()) if d.is_dir()]
+        return [s for s in found if s is not None]
+
+    def get(self, name: str) -> Skill | None:
+        return self._load(self.root / name) if _NAME.match(name) else None
+
+    def save(self, name: str, description: str, command: str) -> Skill:
+        if not _NAME.match(name):
+            raise ValueError("a skill name is lowercase letters, digits, - and _")
+        folder = self.root / name
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "script.sh"
+        body = command.rstrip() + "\n"
+        old = self._load(folder)
+        if path.is_file() and path.read_text(encoding="utf-8") != body:
+            path.replace(folder / f"script.v{len(list(folder.glob('script.v*.sh'))) + 1}.sh")
+            old = None  # the numbers belonged to the old script
+        path.write_text(body, encoding="utf-8")
+        skill = Skill(name, description or (old.description if old else ""), path)
+        if old:
+            skill.runs, skill.ok, skill.last_ms = old.runs, old.ok, old.last_ms
+        self._write(skill)
+        return skill
+
+    def record(self, name: str, *, ok: bool, elapsed_ms: float) -> None:
+        s = self.get(name)
+        if s is not None:
+            s.runs, s.ok, s.last_ms = s.runs + 1, s.ok + int(ok), elapsed_ms
+            with suppress(OSError):
+                self._write(s)
+
+    def command(self, skill: Skill, args: str) -> str:
+        if sys.platform == "win32":
+            return skill.path.read_text(encoding="utf-8").strip()
+        try:
+            parts = shlex.split(args)
+        except ValueError:
+            parts = args.split()
+        return " ".join(["/bin/sh", *(shlex.quote(p) for p in (str(skill.path), *parts))])
+
+    def describe(self) -> str:
+        skills = self.all()
+        if not skills:
+            return ""
+        lines = [
+            f"- {s.name}: {s.description[:160]} (worked {s.ok} of {s.runs} runs"
+            + (f", {s.last_ms / 1000:.1f}s)" if s.runs else ")")
+            for s in sorted(skills, key=lambda s: -s.runs)[:40]
+        ]
+        return "Saved skills (run_skill NAME ARGS):\n" + "\n".join(lines) + "\n"
+
+
+# ------------------------------------------------------------------ what the planner can write
+@dataclass(frozen=True)
+class ToolCall:
+    kind: str  # bash | skill | save | show | stop | check
+    body: str = ""
+    name: str = ""
+    keep: bool = False
+    background: bool = False
+    limit_s: float | None = None
+
+
+_RUN = re.compile(r"^(run_bash|bash|run_skill)\[([^\]\n]*)\]\s+(.+)$", re.I | re.S)
+_SKILL = re.compile(r"^run_skill\s+(.+)$", re.I | re.S)
+_SAVE = re.compile(r"^save_skill\s+([\w-]+)\s*:?\s*(.*)$", re.I | re.S)
+_ONE = re.compile(r"^(show_skill|stop_script|check_script)\s+([\w-]+)\s*$", re.I)
+
+
+def _options(text: str) -> dict[str, Any]:
+    opts: dict[str, Any] = {}
+    for part in (p.strip() for p in text.split(",")):
+        key, _, value = part.partition("=")
+        key, value = key.strip().lower(), value.strip()
+        if key == "keep":
+            opts["keep"] = opts["background"] = True
+        elif key == "background":
+            opts["background"] = True
+        elif key == "name" and _NAME.match(value.lower()):
+            opts["name"] = value.lower()
+        elif key == "timeout":
+            with suppress(ValueError):
+                opts["limit_s"] = min(MAX_FOREGROUND_S, max(1.0, float(value.rstrip("s"))))
+    return opts
+
+
+def parse_tool_call(plan: str) -> ToolCall | None:
+    text = (plan or "").strip()
+    opts: dict[str, Any] = {}
+    if m := _RUN.match(text):
+        opts = _options(m.group(2))
+        text = f"{m.group(1)} {m.group(3)}"
+    if m := _SKILL.match(text):
+        name, _, args = m.group(1).strip().partition(" ")
+        opts.setdefault("name", name.lower())
+        return ToolCall("skill", body=f"{name.lower()} {args.strip()}".strip(), **opts)
+    if cmd := parse_bash_directive(text):
+        return ToolCall("bash", body=cmd, **opts)
+    if m := _SAVE.match(text):
+        return ToolCall("save", body=m.group(2).strip().strip('"'), name=m.group(1).lower())
+    if m := _ONE.match(text):
+        return ToolCall(m.group(1).lower().split("_")[0], name=m.group(2).lower())
+    return None
+
+
+class ScriptTools:
+    """Carries out the planner's tool calls."""
+
+    def __init__(self, cwd: str | Path, *, default_limit_s: float = 30.0):
+        self.cwd = Path(cwd)
+        self.default_limit_s = default_limit_s
+        self.runner = ScriptRunner()
+        self.skills = SkillStore(self.cwd / "skills")
+        self._last_ok = ""
+        self._ok: dict[str, str] = {}  # by the name the planner gave the script
+
+    def note(self) -> str:
+        return self.runner.describe() + self.skills.describe()
+
+    def _say(self, call: ToolCall, text: str, *, ok: bool = True) -> BashExecResult:
+        what = f"{call.kind} {call.name or call.body}".strip()
+        return BashExecResult(what, 0 if ok else 1, text if ok else "", "" if ok else text, 0.0)
+
+    async def begin(self, call: ToolCall) -> Script | BashExecResult:
+        """Start the call. A foreground script comes back running; anything else comes back answered."""
+        if call.kind in ("bash", "skill"):
+            return await self._run(call)
+        if call.kind == "save":
+            source = self._ok.get(call.name) or self._last_ok
+            if not source:
+                return self._say(call, "Nothing to save: no script has succeeded yet.", ok=False)
+            try:
+                skill = self.skills.save(call.name, call.body, source)
+            except (OSError, ValueError) as exc:
+                return self._say(call, f"Not saved: {exc}", ok=False)
+            first = source.strip().splitlines()[0][:80]
+            return self._say(call, f"Saved as {skill.name}: {len(source.splitlines())} lines, starting with: {first}")
+        if call.kind == "show":
+            found = self.skills.get(call.name)
+            return self._say(call, found.path.read_text(encoding="utf-8") if found else "No such skill.", ok=bool(found))
+        if call.kind == "stop":
+            targets = list(self.runner.running()) if call.name == "all" else [self.runner.find(call.name)]
+            names = await self.runner.stop([s for s in targets if s is not None])
+            return self._say(call, f"Stopped: {', '.join(names)}" if names else "No such script is running.", ok=bool(names))
+        script = self.runner.find(call.name)
+        if script is None:
+            return self._say(call, "No such script.", ok=False)
+        if not script.running:
+            script.reported = True
+        res = script.result()
+        state = "still running" if script.running else f"ended, exit_code={script.exit_code}"
+        return self._say(call, f"{state}\n{(res.stdout + res.stderr)[-4000:]}")
+
+    async def _run(self, call: ToolCall) -> Script | BashExecResult:
+        command, env, skill_name = normalize_bash_command(call.body), None, ""
+        checked = command
+        if call.kind == "skill":
+            skill_name, _, args = call.body.partition(" ")
+            skill = self.skills.get(skill_name)
+            if skill is None:
+                return self._say(call, f"No skill named {skill_name}.", ok=False)
+            command, env = self.skills.command(skill, args), {"SKILL_DIR": str(skill.path.parent)}
+            checked = f"{skill.path.read_text(encoding='utf-8')}\n{args}"
+        if reason := check_bash_safety(checked):
+            return BashExecResult(command, -1, "", reason, 0.0, blocked=True, block_reason=reason)
+        if call.name and (old := self.runner.find(call.name)) is not None and old.running:
+            return self._say(call, f"{call.name} is already running; stop it first or use another name.", ok=False)
+        limit = call.limit_s or (None if call.keep else MAX_FOREGROUND_S if call.background else self.default_limit_s)
+        script = await self.runner.start(
+            command, cwd=self.cwd, name=call.name, keep=call.keep, background=call.background,
+            limit_s=limit, env=env, skill=skill_name,
+        )
+        if not call.background:
+            return script
+        with suppress(TimeoutError):  # a script that breaks at once should say so now
+            await asyncio.wait_for(script.finished.wait(), timeout=0.8)
+        if not script.running:
+            return await self.finish(script)
+        kind = "until stop_script, Esc twice or quitting" if script.keep else "until this task ends"
+        return self._say(call, f"{script.name} is running in the background {kind}.")
+
+    async def finish(self, script: Script) -> BashExecResult:
+        res = await self.runner.wait(script)
+        ok = res.exit_code == 0 and not res.timed_out
+        if script.skill:
+            if not script.stopped:
+                self.skills.record(script.skill, ok=ok, elapsed_ms=res.elapsed_ms)
+        elif ok:
+            self._last_ok = self._ok[script.name] = script.command
+        return res

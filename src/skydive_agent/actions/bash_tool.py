@@ -226,35 +226,15 @@ async def run_safe_bash(
             block_reason=reason,
         )
 
-    proc = await asyncio.create_subprocess_shell(
-        command,
-        cwd=str(cwd),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    from .scripts import ScriptRunner
+
+    runner = ScriptRunner()
+    script = await runner.start(command, cwd=cwd, limit_s=max(1.0, timeout_s))
     try:
-        raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=max(1.0, timeout_s))
-        elapsed = (time.perf_counter() - t0) * 1000.0
-        out = decode_process_output(raw_out)[: max_output_chars * 2]
-        err = decode_process_output(raw_err)[: max_output_chars * 2]
-        return BashExecResult(
-            command=command,
-            exit_code=int(proc.returncode or 0),
-            stdout=out,
-            stderr=err,
-            elapsed_ms=elapsed,
-        )
-    except TimeoutError:
-        try:
-            proc.kill()
-            await proc.wait()
-        except Exception:
-            pass
-        return BashExecResult(
-            command=command,
-            exit_code=-1,
-            stdout="",
-            stderr=f"Command timed out after {timeout_s:.1f}s",
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            timed_out=True,
-        )
+        res = await runner.wait(script)
+    except BaseException:
+        await runner.stop_all()  # a cancelled command must not keep running
+        raise
+    res.stdout = res.stdout[: max_output_chars * 2]
+    res.stderr = res.stderr[: max_output_chars * 2]
+    return res

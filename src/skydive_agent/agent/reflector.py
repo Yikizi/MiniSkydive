@@ -85,6 +85,7 @@ class PostActionReflector:
         history_bounds: tuple[str, str] | None = None,
         session_index: str = "",
         frame_warning: str = "",
+        context_note: str = "",
     ) -> ReflectionReport:
         executed = "\n".join(
             f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
@@ -123,6 +124,7 @@ class PostActionReflector:
             f"{frame_note}"
             f"{bounds_note}"
             f"{loop_block}"
+            f"{context_note}"
             "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) is truly achieved. "
             "If you need earlier interactions/screenshots or local shell info, invoke `recall_history ...` or `run_bash ...` in next_action_plan. "
             "Otherwise write a clear ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step). "
@@ -175,6 +177,7 @@ class PostActionReflector:
         memory: SharedKVCacheMemory32K,
         bash_result: BashExecResult,
         tool_index: int = 1,
+        context_note: str = "",
     ) -> ReflectionReport:
         """Feed slow-model bash stdout/stderr/exit_code back into the shared append-only memory."""
         bash_prompt = (
@@ -183,6 +186,7 @@ class PostActionReflector:
             f"Goal: {goal}\n"
             f"[BASH TOOL RESULT]\n"
             f"{bash_result.format_text()}\n"
+            f"{context_note}"
             "Use the command result above to decide whether the goal is now complete, invoke another `run_bash ...` / `recall_history ...`, "
             "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
             "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."

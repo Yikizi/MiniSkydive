@@ -676,7 +676,7 @@ class SkydiveAppSession:
             self._realtime = RealtimeSessionBridge(
                 cfg_getter=lambda: self.runtime.cfg.llm,
                 coord_space_getter=lambda: self.runtime.cfg.agent.coord_space,
-                max_steps_getter=lambda: self.runtime.cfg.agent.max_steps_per_task,
+                max_steps_getter=lambda: self.runtime.cfg.agent.max_steps_per_task or 36,
                 latest_frame_getter=lambda: self.latest_app_frame or self._provide_latest_frame(self.latest_app_seq),
                 fresh_frame_capturer=self._capture_fresh_frame,
                 action_executor=self._wire_executor.execute,
@@ -1403,6 +1403,8 @@ class SkydiveAppSession:
             if self._realtime is not None:
                 await self._realtime.cancel_current(reason=f"nack:{scope}")
             await self.runtime.stop_current(reason=f"nack:{scope}")
+            if scope == "escape":
+                await self.runtime.tools.runner.stop_all()
             await self._close_active_tasks("stopped", outcome="cancelled", reason=f"nack:{scope}")
             if scope == "escape":
                 if self.live_on:
@@ -1619,6 +1621,8 @@ class SkydiveAppSession:
         if self._realtime is not None:
             await self._realtime.cancel_current(reason="user_esc")
         await self.runtime.stop_current(reason="user_esc")
+        if is_double:
+            await self.runtime.tools.runner.stop_all()  # also the scripts that were told to stay
         await self._close_active_tasks("stopped", outcome="cancelled", reason="user_double_esc" if is_double else "user_esc")
         if is_double:
             if self.live_on:

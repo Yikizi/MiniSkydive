@@ -159,7 +159,7 @@ class ASRConfig:
 
 @dataclass
 class AgentConfig:
-    max_steps_per_task: int = 36
+    max_steps_per_task: int = 0  # 0 = no limit; a task whose screen and actions stop changing pauses by itself
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
     reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)

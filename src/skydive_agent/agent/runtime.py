@@ -10,12 +10,14 @@ import asyncio
 import inspect
 import io
 import math
+import re
 import time
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from PIL import Image, ImageDraw
 
-from ..actions.bash_tool import parse_bash_directive, run_safe_bash
+from ..actions.bash_tool import BashExecResult
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
@@ -29,6 +31,7 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
+from ..actions.scripts import Script, ScriptTools, ToolCall, parse_tool_call
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
@@ -41,6 +44,27 @@ from .prompts import build_system_prompt
 from .reflector import PostActionReflector
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
+_GOAL_MARK = re.compile(r"^\s*#\s*goal:\s*(keep|new|stop)\b", re.I | re.M)
+_PAUSED_GOAL_S = 600.0  # how long a goal that waits for the user can still be picked up
+_STALL_CHECKS = 6  # planner checks in a row with the same screen and the same actions
+
+
+@dataclass
+class OpenGoal:
+    """What the user wants done. It outlives a single run: talking to the agent does not end it."""
+
+    text: str
+    status: str = "running"  # running | interrupted (by speech) | paused (waiting for the user)
+    plan: str = ""
+    plan_current: bool = False  # False once the planner has started to replace the plan
+    notes: list[str] = field(default_factory=list)
+    script: Script | None = None  # the planner was waiting for this one
+    touched: float = field(default_factory=time.monotonic)
+
+    def prompt(self) -> str:
+        if not self.notes:
+            return self.text
+        return f"{self.text}\nSaid by the user since:\n" + "\n".join(f"- {n}" for n in self.notes[-6:])
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
@@ -113,6 +137,8 @@ class SkyDiveRuntime:
         self._tasks_processed = 0
         self._user_request_count = 0
         self._active_watch_items: list[str] = []
+        self._open_goal: OpenGoal | None = None
+        self.tools = ScriptTools(self.history.session_dir, default_limit_s=self.cfg.agent.slow_bash_timeout_s)
         self.last_action_finished_at: float = 0.0
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
@@ -570,8 +596,16 @@ class SkyDiveRuntime:
             task.cancel()
 
     async def stop_current(self, reason: str = "user_stop") -> None:
+        # Speech only interrupts: the goal stays open and its script keeps running until we know what was said.
+        interrupted = reason.startswith("superseded_by_")
+        if self._open_goal is not None and self._state == "running" and interrupted:
+            self._open_goal.status = "interrupted"
+            self._open_goal.touched = time.monotonic()
         self._cancel_event.set()
         self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
+        if not interrupted:
+            self._open_goal = None
+            await self.tools.runner.stop_task()
         self._drop_queued_partial()
         task = self._active_task
         if task is not None and not task.done():
@@ -620,11 +654,20 @@ class SkyDiveRuntime:
         self._live_stream_frames.clear()
         self._live_stream_event.clear()
         self._live_speech_event.clear()
+        carry = self._open_goal
+        if carry is not None and (
+            carry.status == "running"
+            or (carry.status == "paused" and time.monotonic() - carry.touched > _PAUSED_GOAL_S)
+        ):
+            carry = None
+        if carry is None:
+            await self.tools.runner.stop_task()
+            self._open_goal = OpenGoal(goal)
         self._current_goal = goal
         self._state = "running"
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
-        self._active_task = asyncio.create_task(self._run_goal(goal, source=source))
+        self._active_task = asyncio.create_task(self._run_goal(goal, source=source, carry=carry))
         if wait:
             return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
@@ -891,6 +934,81 @@ class SkyDiveRuntime:
             return 1.0
 
     # ------------------------------------------------------------ core loop
+    def _tools_note(self) -> str:
+        return self.tools.note() if self.cfg.agent.allow_slow_bash else ""
+
+    @staticmethod
+    def _carry_note(carry: OpenGoal | None) -> str:
+        if carry is None:
+            return ""
+        state = "you were working on it when the user spoke" if carry.status == "interrupted" else "waiting for the user"
+        keep = (
+            "a remark, praise, question, hint, correction, \"go on\", or filler such as \"mm-hmm\". "
+            "Answer or act on it; the open goal goes on by itself."
+            if carry.status == "interrupted"
+            else "only when the words are about the open goal: they answer it, correct it or tell you to go on."
+        )
+        plan = f"Its plan: {carry.plan[:600]}\n" if carry.plan else ""
+        return (
+            f"OPEN GOAL ({state}): {carry.prompt()}\n{plan}"
+            "First decide what the user's words mean for the open goal and write exactly one of these as your first line:\n"
+            f"`# goal: keep` - {keep}\n"
+            "`# goal: new` - a different task, or a question that has nothing to do with a waiting goal.\n"
+            "`# goal: stop` - the user wants the open goal to end.\n"
+            "Then write your commands as usual. After `keep`, `done` only ends your answer, not the open goal.\n"
+        )
+
+    async def _say(self, step: int, text: str) -> None:
+        """Tell the user something the runtime decided. The agent never stops without a word."""
+        cmd = ActionCommand(verb="say", args={"text": text}, raw=f'say "{text}"')
+        await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+        res = await self.executor.execute(cmd, self._latest_frame)
+        await self._emit("action.result", step=step, **res.to_dict())
+        await self._emit("assistant.reply", step=step, text=text)
+        self.history.log_actions(step, cmd.raw, [res])
+
+    async def _run_tool(
+        self,
+        call: ToolCall | None,
+        *,
+        step: int,
+        tracked: OpenGoal | None,
+        attached: Script | None = None,
+    ) -> BashExecResult:
+        """Run one tool call, or go on waiting for a script that was running when the user spoke."""
+        if attached is None:
+            assert call is not None
+            await self._emit("bash.started", step=step, command=call.body or f"{call.kind} {call.name}")
+            begun = await self.tools.begin(call)
+        else:
+            begun = attached
+        if isinstance(begun, Script):
+            if tracked is not None:
+                tracked.script = begun
+            res = await self.tools.finish(begun)
+            if tracked is not None:
+                tracked.script = None
+        else:
+            res = begun
+        self.history.log_bash(
+            res.command,
+            exit_code=res.exit_code,
+            elapsed_ms=res.elapsed_ms,
+            stdout=res.stdout,
+            stderr=res.stderr,
+            blocked=res.blocked,
+        )
+        await self._emit(
+            "bash.result",
+            step=step,
+            command=res.command,
+            exit_code=res.exit_code,
+            blocked=res.blocked,
+            timed_out=res.timed_out,
+            elapsed_ms=round(res.elapsed_ms, 1),
+        )
+        return res
+
     async def _run_goal(
         self,
         goal: str,
@@ -900,7 +1018,9 @@ class SkyDiveRuntime:
         watch_frame: ScreenFrame | None = None,
         change_ratio: float = 0.0,
         early_partial: bool = False,
+        carry: OpenGoal | None = None,
     ) -> dict[str, Any]:
+        utterance = goal
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
         instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
@@ -982,6 +1102,13 @@ class SkyDiveRuntime:
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
+        tracked = self._open_goal if acted_any else None  # probes and screen watching have no goal of their own
+        max_steps = self.cfg.agent.max_steps_per_task  # 0 = no limit; a task that stops moving ends by itself
+        step_total = f"/{max_steps}" if max_steps > 0 else ""
+        attached: Script | None = None
+        stalled_checks = 0
+        seen_bursts: list[str] = []
+        checked_jpeg: bytes | None = None
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -991,7 +1118,7 @@ class SkyDiveRuntime:
             return 0
 
         try:
-            while step < self.cfg.agent.max_steps_per_task:
+            while max_steps <= 0 or step < max_steps:
                 if self._cancel_event.is_set():
                     final_status = "stopped"
                     break
@@ -1056,7 +1183,7 @@ class SkyDiveRuntime:
                     )
                 elif step == 1 and not self._initial_frame_recorded:
                     attach_frame = initial_frame
-                    pin_turn = True
+                    pin_turn = carry is None
                     self._initial_frame_recorded = True
                     frame_info = (
                         f"Initial screenshot seq={attach_frame.seq} captured at {attach_frame.ts_str} "
@@ -1070,7 +1197,8 @@ class SkyDiveRuntime:
                         f"User request ({source}): {goal}\n"
                         f"{frame_info}\n"
                         f"{_res_note(attach_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                        f"Step: {step}{step_total}\n"
+                        f"{self._carry_note(carry)}{self._tools_note()}"
                         + _FAST_OUTPUT
                     )
                 elif step == 1:
@@ -1080,7 +1208,8 @@ class SkyDiveRuntime:
                         f"Timestamp: {format_ts()}\n"
                         f"New user request ({source}): {goal}\n"
                         f"{_res_note(attach_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                        f"Step: {step}{step_total}\n"
+                        f"{self._carry_note(carry)}{self._tools_note()}"
                         + _FAST_OUTPUT
                     )
                 elif not from_reflect:
@@ -1121,7 +1250,7 @@ class SkyDiveRuntime:
                         f"Timestamp: {format_ts()}\n"
                         f"Goal: {goal}\n"
                         f"{_res_note(res_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
+                        f"Step: {step}{step_total} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
                         f"Previous action: {pending_fast_summary}\n"
                         f"{motion_note}"
                         f"{post_action_stale_note}{stream_notes}"
@@ -1168,7 +1297,7 @@ class SkyDiveRuntime:
                         f"Timestamp: {format_ts()}\n"
                         f"Goal: {goal}\n"
                         f"{_res_note(res_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
+                        f"Step: {step}{step_total}\n"
                         f"{think_update_note}"
                         f"{post_action_stale_note}{stream_notes}"
                         f"Execute the planner's next_action_plan: {active_plan}"
@@ -1414,6 +1543,49 @@ class SkyDiveRuntime:
                     )
                 burst_action_results.extend(step_results)
 
+                def _step_record() -> dict[str, Any]:
+                    return {
+                        "step": step,
+                        "fast_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+                        "fast_usage": fast_usage,
+                        "actions": [r.to_dict() for r in step_results],
+                        "reflection": None,
+                    }
+
+                if step == 1 and carry is not None:
+                    # The user spoke while a goal was open, and Terra has said what the words mean for that goal.
+                    mark = _GOAL_MARK.search(raw_action_text)
+                    meaning = mark.group(1).lower() if mark else ("keep" if carry.status == "interrupted" else "new")
+                    script, was_interrupted = carry.script, carry.status == "interrupted"
+                    print(f"[GOAL] {meaning}: {carry.text[:80]!r}", flush=True)
+                    if meaning == "keep":
+                        carry.notes.append(utterance)
+                        carry.status, carry.touched = "running", time.monotonic()
+                        goal = carry.prompt()
+                        self._current_goal = goal
+                        if script is not None:
+                            attached = script
+                            fast_escalated = True  # straight back to the planner that was waiting for it
+                        elif was_interrupted and carry.plan and carry.plan_current and not had_gui_action and not fast_escalated:
+                            # A remark or a question: it is answered, so the work goes on where it was.
+                            active_plan = carry.plan
+                            pending_fast_frame = await asyncio.to_thread(self._capture_if_enabled, "resume")
+                            pending_fast_summary = "answered the user; the goal is not finished, so carry on with it"
+                            burst_action_results = []
+                            burst_steps = 0
+                            all_steps.append(_step_record())
+                            continue
+                    else:
+                        await self.tools.runner.stop_task()
+                        if meaning == "stop":
+                            tracked = self._open_goal = None
+                            if not had_gui_action and not fast_escalated:
+                                all_steps.append(_step_record())
+                                final_status = "completed"
+                                break
+                        else:
+                            tracked = self._open_goal = OpenGoal(utterance)
+
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
                 if is_pure_wait:
                     # Consecutive `wait` steps are normal when observing live motion; allow extended fast observation
@@ -1442,7 +1614,7 @@ class SkyDiveRuntime:
                     or (not had_gui_action)
                     or repeated_same_action
                     or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
-                    or (step >= self.cfg.agent.max_steps_per_task)
+                    or (max_steps > 0 and step >= max_steps)
                 )
 
                 if not fast_stopped:
@@ -1571,6 +1743,9 @@ class SkyDiveRuntime:
                     if drained_pre_reflect:
                         post_frame = drained_pre_reflect[-1]
 
+                if tracked is not None:
+                    tracked.plan_current = False
+                burst_signature = "|".join(r.command.raw.strip().lower() for r in burst_action_results)
                 think_captured_frames: list[ScreenFrame] = []
                 think_stop = asyncio.Event()
 
@@ -1612,18 +1787,39 @@ class SkyDiveRuntime:
                 think_recorder = asyncio.create_task(_record_frames_during_think())
                 try:
                     await self._emit("reflection.started", step=step)
-                    report = await self.reflector.evaluate(
-                        goal=goal,
-                        step=step,
-                        action_results=burst_action_results,
-                        memory=self.memory,
-                        post_action_frame=post_frame,
-                        history_path=str(self.history.history_path),
-                        loop_note=loop_note,
-                        frame_warning=post_action_stale_note,
-                        history_bounds=self.history.time_bounds(),
-                        session_index=self.history.session_index(),
+                    # Terra can start a saved skill itself; the planner then only checks the result.
+                    direct = next(
+                        (parse_tool_call(str(r.command.args.get("text") or "")) for r in step_results if r.command.verb == "escalate"),
+                        None,
                     )
+                    if direct is not None and (direct.kind != "skill" or not self.cfg.agent.allow_slow_bash):
+                        direct = None
+                    used_tool = attached is not None or direct is not None
+                    if used_tool:
+                        tool_res = await self._run_tool(direct, step=step, tracked=tracked, attached=attached)
+                        attached = None
+                        report = await self.reflector.evaluate_with_bash(
+                            goal=goal,
+                            step=step,
+                            memory=self.memory,
+                            bash_result=tool_res,
+                            tool_index=0,
+                            context_note=self._tools_note(),
+                        )
+                    else:
+                        report = await self.reflector.evaluate(
+                            goal=goal,
+                            step=step,
+                            action_results=burst_action_results,
+                            memory=self.memory,
+                            post_action_frame=post_frame,
+                            history_path=str(self.history.history_path),
+                            loop_note=loop_note,
+                            frame_warning=post_action_stale_note,
+                            history_bounds=self.history.time_bounds(),
+                            session_index=self.history.session_index(),
+                            context_note=self._tools_note(),
+                        )
                     burst_action_results = []
                     burst_steps = 0
                     recent_signatures.clear()
@@ -1648,12 +1844,12 @@ class SkyDiveRuntime:
                     max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
                     while decision.should_continue and tool_rounds < max_tool_rounds:
                         recall_req = parse_recall_directive(decision.next_action_plan)
-                        bash_cmd = (
-                            parse_bash_directive(decision.next_action_plan)
+                        call = (
+                            parse_tool_call(decision.next_action_plan)
                             if (recall_req is None and self.cfg.agent.allow_slow_bash)
                             else None
                         )
-                        if recall_req is None and bash_cmd is None:
+                        if recall_req is None and call is None:
                             break
                         tool_rounds += 1
                         if recall_req is not None:
@@ -1685,36 +1881,16 @@ class SkyDiveRuntime:
                                 recall_index=tool_rounds,
                             )
                         else:
-                            assert bash_cmd is not None
-                            await self._emit("bash.started", step=step, command=bash_cmd)
-                            bash_res = await run_safe_bash(
-                                bash_cmd,
-                                cwd=self.history.session_dir,
-                                timeout_s=self.cfg.agent.slow_bash_timeout_s,
-                            )
-                            self.history.log_bash(
-                                bash_res.command,
-                                exit_code=bash_res.exit_code,
-                                elapsed_ms=bash_res.elapsed_ms,
-                                stdout=bash_res.stdout,
-                                stderr=bash_res.stderr,
-                                blocked=bash_res.blocked,
-                            )
-                            await self._emit(
-                                "bash.result",
-                                step=step,
-                                command=bash_res.command,
-                                exit_code=bash_res.exit_code,
-                                blocked=bash_res.blocked,
-                                timed_out=bash_res.timed_out,
-                                elapsed_ms=round(bash_res.elapsed_ms, 1),
-                            )
+                            assert call is not None
+                            used_tool = True
+                            bash_res = await self._run_tool(call, step=step, tracked=tracked)
                             report = await self.reflector.evaluate_with_bash(
                                 goal=goal,
                                 step=step,
                                 memory=self.memory,
                                 bash_result=bash_res,
                                 tool_index=tool_rounds,
+                                context_note=self._tools_note(),
                             )
                         if report.evicted_before_call:
                             st = self.memory.stats()
@@ -1792,11 +1968,36 @@ class SkyDiveRuntime:
                             await self._emit("action.result", step=step, **say_res.to_dict())
                             self.history.log_actions(step, say_cmd.raw, [say_res])
                     final_status = "completed"
+                    if tracked is not None and self._open_goal is tracked:
+                        self._open_goal = None
                     break
                 if not decision.should_continue:
                     final_status = "paused"
                     break
                 active_plan = decision.next_action_plan
+                if tracked is not None:
+                    tracked.plan, tracked.plan_current = active_plan, True
+
+                # No step limit, but not forever either: the same screen and the same actions, over and over, is stuck.
+                shown = post_think_frames[-1] if post_think_frames else self._latest_frame
+                shown_jpeg = shown.jpeg_bytes if shown is not None else None
+                moved = used_tool or burst_signature not in seen_bursts
+                if not moved and shown_jpeg is not None and checked_jpeg is not None:
+                    moved = await asyncio.to_thread(self._visual_diff_ratio, checked_jpeg, shown_jpeg) >= 0.01
+                seen_bursts = [*seen_bursts, burst_signature][-4:]
+                checked_jpeg = shown_jpeg
+                stalled_checks = 0 if moved else stalled_checks + 1
+                if stalled_checks >= _STALL_CHECKS:
+                    final_status = "stalled"
+                    await self._say(step, "I'm stuck: nothing changes any more, so I've paused. Tell me how to go on.")
+                    break
+
+            if tracked is not None and self._open_goal is tracked and final_status != "stopped":
+                tracked.status, tracked.touched = "paused", time.monotonic()
+                if final_status == "max_steps":
+                    await self._say(step, f"I've paused after {step} steps and it isn't finished yet. Say go on and I'll continue.")
+            if acted_any and final_status != "stopped" and (self._open_goal is None or self._open_goal is tracked):
+                await self.tools.runner.stop_task()  # kept scripts go on
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":
@@ -1831,6 +2032,9 @@ class SkyDiveRuntime:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if tracked is not None and self._open_goal is tracked:
+                tracked.status, tracked.touched = "paused", time.monotonic()
+                await self.tools.runner.stop_task()
             await self._emit("error", message=str(exc), goal=goal, step=step)
             if acted_any:
                 await self._emit("task.completed", status="error", goal=goal, total_steps=step)
@@ -1854,6 +2058,7 @@ class SkyDiveRuntime:
                 self._partial_requeue_task = asyncio.create_task(self.submit_partial_speech(queued, wait=False))
 
     async def aclose(self) -> None:
+        await self.tools.runner.stop_all()
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
             await asyncio.gather(self._prefill_task, return_exceptions=True)
