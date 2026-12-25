@@ -413,6 +413,8 @@ class ScriptTools:
         """`$PY` with `hands` importable, in the coordinates of the screenshots."""
         lib = str(Path(__file__).resolve().parent.parent / "script_lib")
         env = {"PY": sys.executable, "PYTHONPATH": lib, "PYTHONDONTWRITEBYTECODE": "1"}
+        if os.access(f"{lib}/python", os.X_OK):
+            env |= {"PY": f"{lib}/python", "HANDS_PYTHON": sys.executable, "HANDS_LIB": lib}
         if self.screen[0]:
             env["HANDS_W"], env["HANDS_H"] = str(self.screen[0]), str(self.screen[1])
         return env

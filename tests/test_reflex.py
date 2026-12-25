@@ -17,6 +17,20 @@ from test_screen_feed import H, W, App
 LINE = "set_reflex verify when=300,200 is=#4285f4 tol=30: click 320 210 && press enter"
 
 
+def test_the_library_survives_a_pythonpath_of_the_script(tmp_path):
+    (tmp_path / "mine").mkdir()
+    (tmp_path / "mine" / "chessish.py").write_text("x = 7\n")
+
+    async def go():
+        tools = ScriptTools(tmp_path)
+        for prefix, extra in (("PYTHONPATH=./mine ", "import chessish; print(chessish.x)"), ("", "print(7)")):
+            script = await tools.begin(parse_tool_call(f"run_bash {prefix}$PY - a <<'PY'\nimport sys\nfrom hands import *\n{extra}\nprint(sys.argv[1])\nPY"))
+            res = await tools.finish(script)
+            assert res.stdout.split() == ["7", "a"], res
+
+    asyncio.run(go())
+
+
 def test_lines():
     calls, rest = split_plan(LINE + "\nSay \"Now look sad.\"")
     assert [c.kind for c in calls] == ["set_reflex"] and rest.startswith("Say")
