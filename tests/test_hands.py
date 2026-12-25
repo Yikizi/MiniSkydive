@@ -1,0 +1,89 @@
+"""The script library: colors as in CSS, coordinates as in the screenshots, and no key left held."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+if sys.platform != "darwin":
+    pytest.skip("macOS only", allow_module_level=True)
+
+import Quartz as Q
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src" / "skydive_agent" / "script_lib"))
+import hands  # noqa: E402
+
+
+@pytest.fixture
+def posted(monkeypatch):
+    events = []
+    monkeypatch.setattr(hands.Q, "CGEventPost", lambda tap, e: events.append(e))
+    monkeypatch.setattr(hands, "front", lambda: (hands._app, ""))
+    return events
+
+
+@pytest.fixture
+def display(monkeypatch):
+    """A Retina Display P3 screen: blue, with a #dbdaf0 swatch and three yellow dots given in screenshot pixels."""
+    pw, ph = hands.W * 2, hands.H * 2
+    p3, srgb = Q.CGColorSpaceCreateWithName(Q.kCGColorSpaceDisplayP3), Q.CGColorSpaceCreateWithName(Q.kCGColorSpaceSRGB)
+    ctx = Q.CGBitmapContextCreate(None, pw, ph, 8, 0, p3, Q.kCGImageAlphaNoneSkipLast)
+
+    def fill(color, shape, x, y, w, h):
+        Q.CGContextSetFillColorWithColor(ctx, Q.CGColorCreate(srgb, [c / 255 for c in hands.rgb(color)] + [1]))
+        shape(ctx, Q.CGRectMake(x * 2, ph - (y + h) * 2, w * 2, h * 2))
+
+    fill("#4687c9", Q.CGContextFillRect, 0, 0, hands.W, hands.H)
+    fill("#dbdaf0", Q.CGContextFillRect, 500, 600, 260, 100)
+    for x, y in ((100, 200), (400, 250), (900, 300)):
+        fill("#ffcc00", Q.CGContextFillEllipseInRect, x - 20, y - 20, 40, 40)
+    image = Q.CGBitmapContextCreateImage(ctx)
+
+    def grab(_, rect):
+        sx, sy = hands._sx / 2, hands._sy / 2
+        return Q.CGImageCreateWithImageInRect(
+            image, Q.CGRectMake(rect.origin.x / sx, rect.origin.y / sy, rect.size.width / sx, rect.size.height / sy)
+        )
+
+    monkeypatch.setattr(hands.Q, "CGDisplayCreateImageForRect", grab)
+
+
+def test_colors_are_css_colors(display):
+    """The Password Game wanted #dbdaf0-like exact hex; the old script mixed up color spaces."""
+    assert hands.near(hands.pixel(630, 650), "#dbdaf0", tol=1)
+    assert hands.near(hands.pixel(10, 10), "#4687c9", tol=1)
+
+
+def test_find_gives_places_to_click(display):
+    dots = sorted((d["x"], d["y"]) for d in hands.find("#ffcc00", tol=20))
+    assert len(dots) == 3
+    assert all(abs(a - x) <= 2 and abs(b - y) <= 2 for (a, b), (x, y) in zip(dots, ((100, 200), (400, 250), (900, 300))))
+    inside = hands.find("#ffcc00", box=(300, 150, 300, 200), tol=20)
+    assert [(abs(d["x"] - 400) <= 2, abs(d["y"] - 250) <= 2) for d in inside] == [(True, True)]
+
+
+def test_wait_color(display):
+    assert hands.wait_color(630, 650, "#dbdaf0", tol=3, timeout=0.5)
+    assert not hands.wait_color(630, 650, "#00ff00", timeout=0.05)
+
+
+def test_click_lands_on_the_screenshot_point(posted):
+    hands.click(640, 400)
+    p = Q.CGEventGetLocation(posted[0])
+    assert len(posted) == 2 and abs(p.x / hands._sx - 640) < 1 and abs(p.y / hands._sy - 400) < 1
+
+
+def test_keys_leave_no_modifier_held(posted):
+    hands.key("cmd+a")
+    hands.write("õ 🐛")
+    flags = [bool(Q.CGEventGetFlags(e) & Q.kCGEventFlagMaskCommand) for e in posted]
+    assert flags[:2] == [True, False] and not any(flags[2:])
+
+
+def test_stops_when_another_app_comes_to_the_front(posted, monkeypatch):
+    monkeypatch.setattr(hands, "front", lambda: ("Mail", ""))
+    monkeypatch.setattr(hands, "_app", "Helium")
+    with pytest.raises(SystemExit):
+        hands.click(1, 1)
+    assert not posted
