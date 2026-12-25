@@ -127,6 +127,7 @@ class OpenGoal:
     notes: list[str] = field(default_factory=list)
     script: Script | None = None  # the planner was waiting for this one
     duties: dict[str, Duty] = field(default_factory=dict)
+    tries: dict[str, int] = field(default_factory=dict)  # by script name
     touched: float = field(default_factory=time.monotonic)
 
     def prompt(self) -> str:
@@ -1198,6 +1199,15 @@ class SkyDiveRuntime:
         await self._emit("assistant.reply", step=step, text=text)
         self.history.log_actions(step, cmd.raw, [res])
 
+    def _count_try(self, goal: OpenGoal, what: str) -> None:
+        """The third time the same thing is tried, looking at what happened beats another guess."""
+        goal.tries[what] = goal.tries.get(what, 0) + 1
+        if goal.tries[what] % 3 == 0 and self.tools.recording is not None:
+            self.tools.notices.append(
+                f"That was try {goal.tries[what]} of {what}. If it does not work yet, do not change it by guessing: look at the "
+                "recording first (`from replay import *`: timeline, sheet, look, track) and say what exactly goes wrong and when."
+            )
+
     async def _frame_after(self, res: BashExecResult) -> ScreenFrame | None:
         """The planner should see what its script did instead of asking for a look first."""
         if res.elapsed_ms < 300 or res.blocked:
@@ -1228,6 +1238,7 @@ class SkyDiveRuntime:
             res = await self.tools.finish(begun)
             if tracked is not None:
                 tracked.script = None
+                self._count_try(tracked, begun.name)
         else:
             res = begun
         self.history.log_bash(
@@ -1766,6 +1777,8 @@ class SkyDiveRuntime:
                 any_overlay_executed_in_task |= had_overlay
                 is_pure_wait = bool(step_results) and all(r.command.verb == "wait" for r in step_results)
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
+                if fast_escalated and acted_any and self._open_goal is not None:
+                    self._count_try(self._open_goal, "the fast model at this")
                 if had_gui_action:
                     any_gui_executed_in_task = True
                 if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:

@@ -11,9 +11,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -48,6 +50,7 @@ class Script:
     hands: bool = False  # it moves the mouse or types
     reflex: str = ""  # what it waits for and does, if it is a reflex
     spare: Spare | None = None  # the loaded Python it was given
+    shown: str = ""  # folder for the pictures it shows
     started: float = field(default_factory=time.perf_counter)
     proc: Any = None
     out: bytearray = field(default_factory=bytearray)
@@ -430,6 +433,19 @@ def split_plan(plan: str) -> tuple[list[ToolCall], str]:
     return calls, "\n".join(lines).strip()
 
 
+def _shown_pictures(script: Script) -> list[tuple[str, bytes]]:
+    """What the script showed with `show()`: the first six."""
+    folder, script.shown = script.shown, ""
+    if not folder:
+        return []
+    out = []
+    for path in sorted(Path(folder).glob("shown-*.jpg"))[:6]:
+        with suppress(OSError):
+            out.append((path.with_suffix(".txt").read_text(encoding="utf-8"), path.read_bytes()))
+    shutil.rmtree(folder, ignore_errors=True)
+    return out
+
+
 class ScriptTools:
     """Carries out the planner's tool calls."""
 
@@ -443,6 +459,7 @@ class ScriptTools:
         self.skills = SkillStore(self.cwd / "skills")
         self._last_ok = ""
         self._ok: dict[str, str] = {}  # by the name the planner gave the script
+        self.recording: Path | None = None  # where the app keeps the last minutes as video
 
     def note(self) -> str:
         news, self.notices = self.notices, []
@@ -463,6 +480,9 @@ class ScriptTools:
             env |= {"PY": f"{lib}/python", "HANDS_PYTHON": sys.executable, "HANDS_LIB": lib}
         if self.screen[0]:
             env["HANDS_W"], env["HANDS_H"] = str(self.screen[0]), str(self.screen[1])
+        env["HANDS_EVENTS"] = str(self.cwd / "events.jsonl")
+        if self.recording is not None:
+            env["HANDS_VIDEO"] = str(self.recording)
         return env
 
     def _say(self, call: ToolCall, text: str, *, ok: bool = True) -> BashExecResult:
@@ -553,11 +573,15 @@ class ScriptTools:
         uses_hands = "from hands import" in checked or "import hands" in checked
         if uses_hands and self.feed and (name := await self.feed.start(*self.screen)):
             env["HANDS_FEED"] = name
+        shown = ""
+        if "replay" in checked:
+            shown = env["HANDS_SHOW"] = tempfile.mkdtemp(prefix="miniskydive-shown-")
         script = await self.runner.start(
             command, cwd=self.cwd, name=call.name, keep=call.keep, background=call.background,
             limit_s=call.limit_s, env=env, skill=skill_name, hands=call.hands or uses_hands,
             uses_py="$PY" in checked or "${PY}" in checked,
         )
+        script.shown = shown
         if not call.background:
             return script
         with suppress(TimeoutError):  # a script that breaks at once should say so now
@@ -580,6 +604,7 @@ class ScriptTools:
                 so_far.stderr[-1000:], so_far.elapsed_ms,
             )
         res = await self.runner.wait(script)
+        res.pictures = _shown_pictures(script)
         ok = res.exit_code == 0 and not res.timed_out
         if script.skill:
             if not script.stopped:

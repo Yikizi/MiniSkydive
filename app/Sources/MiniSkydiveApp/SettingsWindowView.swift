@@ -187,6 +187,7 @@ struct SettingsWindowView: View {
                 Toggle("Show virtual AI cursor overlay", isOn: $vm.virtualCursorEnabled)
                 Toggle("Route short replies & transcripts to bottom captions", isOn: $vm.routeRepliesToCaptions)
                 Toggle("Let model see MiniSkydive's own windows", isOn: $vm.letModelSeeOwnWindow)
+                Toggle("Keep the last 30 minutes of the screen as video (stays on this Mac)", isOn: $vm.recordScreen)
             }
         }
     }

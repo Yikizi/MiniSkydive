@@ -1302,6 +1302,11 @@ class SkydiveAppSession:
             caps = d.get("capabilities")
             if isinstance(caps, list):
                 self.client_capabilities = {str(c) for c in caps if isinstance(c, str)}
+                minutes = self.runtime.cfg.agent.record_minutes
+                if "recording" in self.client_capabilities and minutes > 0 and self._resolved_target() == "macos":
+                    folder = self.runtime.history.session_dir / "video"
+                    self.runtime.tools.recording = folder
+                    await self.emit("record.start", folder=str(folder), minutes=minutes, max_edge=self.runtime.cfg.agent.watch_max_edge)
             if isinstance(d.get("live"), bool):
                 self.live_on = d["live"]
                 if not self.live_on:

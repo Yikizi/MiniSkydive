@@ -29,6 +29,9 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
     public let screenCapture = ScreenCaptureEngine()
     public let screenFeed = ScreenFeed()
+    public let recorder = ScreenRecorder()
+    public var recordingAllowed = true
+    private var recordingWanted: (folder: String, minutes: Double, maxEdge: Int)?
     public let micCapture = MicCaptureEngine()
     public let executor = QuartzActionExecutor()
 
@@ -92,6 +95,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         micCapture.stop()
         Task { await screenCapture.stop() }
         screenFeed.stop()
+        recorder.stopAndWait()
         notifyMain { $0.sessionDidChangeConnection(.offline, detail: nil) }
     }
 
@@ -322,7 +326,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "mode": driveMode ? "drive" : "dry-run",
             "modes": ["drive", "dry-run"],
             "displays": displays,
-            "capabilities": ["fresh_frame", "virtual_cursor"],
+            "capabilities": ["fresh_frame", "virtual_cursor", "recording"],
         ])
     }
 
@@ -422,6 +426,18 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             if self.screenCapture.permissionDenied {
                 self.notifyMain { $0.sessionDidReceiveError(code: "screen", message: msg) }
             }
+        }
+    }
+
+    /// Turning it off also deletes what was recorded.
+    public func setRecording(_ on: Bool) {
+        recordingAllowed = on
+        guard let r = recordingWanted else { return }
+        if on {
+            recorder.start(folder: r.folder, minutes: r.minutes, maxEdge: r.maxEdge)
+        } else {
+            recorder.stop(forget: true)
+            try? FileManager.default.removeItem(atPath: r.folder)  // also what is left from before
         }
     }
 
@@ -578,6 +594,12 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 notes: (d["notes"] as? [String]) ?? []
             )
             notifyMain { $0.sessionDidUpdateTask(record) }
+
+        case "record.start":
+            if let folder = d["folder"] as? String {
+                recordingWanted = (folder, (d["minutes"] as? NSNumber)?.doubleValue ?? 30, (d["max_edge"] as? NSNumber)?.intValue ?? 1280)
+                setRecording(recordingAllowed)
+            }
 
         case "feed.start":
             if let name = d["name"] as? String { screenFeed.start(name: name) }

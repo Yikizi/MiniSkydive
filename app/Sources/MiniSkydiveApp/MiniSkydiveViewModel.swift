@@ -37,7 +37,16 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var phase: AgentPhase = .idle
     @Published var phaseLabel: String = "Listening"
     @Published var phaseDetail: String? = nil
-    @Published var liveEnabled: Bool = true
+    /// Kept over restarts: an app that starts to listen by itself hears what is not meant for it.
+    @Published var liveEnabled: Bool = UserDefaults.standard.object(forKey: "ms.liveEnabled") as? Bool ?? true {
+        didSet { defaults.set(liveEnabled, forKey: "ms.liveEnabled") }
+    }
+    @Published var recordScreen: Bool = UserDefaults.standard.object(forKey: "ms.recordScreen") as? Bool ?? true {
+        didSet {
+            defaults.set(recordScreen, forKey: "ms.recordScreen")
+            session.setRecording(recordScreen)
+        }
+    }
     @Published var isSpeaking: Bool = false
     let mic = MicMeter()  // on its own, so that a sound redraws four small bars and not the whole panel
     @Published var draftText: String = ""
@@ -276,6 +285,7 @@ final class MiniSkydiveViewModel: ObservableObject {
             case .alreadyRunning, .started:
                 self.connectionNote = nil
                 await self.syncConfigFromBackend()
+                self.session.recordingAllowed = self.recordScreen
                 self.session.connect(
                     liveOn: self.liveEnabled,
                     driveMode: self.driveMode,

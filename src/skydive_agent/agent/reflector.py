@@ -191,6 +191,15 @@ class PostActionReflector:
         frame: ScreenFrame | None = None,
     ) -> ReflectionReport:
         """Feed slow-model bash stdout/stderr/exit_code back into the shared append-only memory."""
+        has_screen = frame is not None
+        pictures = [ScreenFrame(jpeg_bytes=jpeg, width=0, height=0) for _, jpeg in bash_result.pictures]
+        shown = (
+            "\nPictures your script showed, in this order, after any screenshot (they are not the screen now):\n"
+            + "\n".join(f"{i}. {label}" for i, (label, _) in enumerate(bash_result.pictures, 1))
+            if pictures else ""
+        )
+        if frame is None and pictures:
+            frame, pictures = pictures[0], pictures[1:]
         bash_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
@@ -198,7 +207,7 @@ class PostActionReflector:
             f"[BASH TOOL RESULT]\n"
             f"{bash_result.format_text()}\n"
             f"{context_note}"
-            f"{'The attached screenshot shows the screen after it.' if frame is not None else ''}\n"
+            f"{'The first attached picture is a screenshot of the screen after it.' if has_screen else ''}{shown}\n"
             "Use the command result above to decide whether the goal is now complete, invoke another `run_bash ...` / `recall_history ...`, "
             "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
             "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
@@ -207,7 +216,7 @@ class PostActionReflector:
             prompt=bash_prompt,
             memory=memory,
             frame=frame,
-            extra_frames=None,
+            extra_frames=pictures or None,
             tag_prefix=f"reflect_bash_{tool_index}_step_{step}",
         )
 

@@ -171,6 +171,7 @@ class AgentConfig:
     dry_run: bool = True
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
     post_action_settle_ms: int = 250
+    record_minutes: float = 30.0  # how far back the planner can look at the screen as video; 0 = no recording
     post_action_fresh_timeout_ms: int = 400
     auto_capture_screen: bool = False
     # Continuous visual screen-change trigger (audio + vision dual-driven)

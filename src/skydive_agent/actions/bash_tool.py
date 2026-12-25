@@ -11,7 +11,7 @@ import locale
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 _DANGEROUS_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -148,6 +148,7 @@ class BashExecResult:
     timed_out: bool = False
     blocked: bool = False
     block_reason: str = ""
+    pictures: list[tuple[str, bytes]] = field(default_factory=list)  # (label, JPEG) the script wants to be seen
 
     def format_text(self, max_chars: int = 6000) -> str:
         if self.blocked:
