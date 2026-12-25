@@ -353,3 +353,118 @@ def test_tool_call_grammar():
     assert parse_tool_call("run_bash [[ -f x ]] && echo y").body == "[[ -f x ]] && echo y"
     assert parse_tool_call("stop_script all").kind == "stop"
     assert parse_tool_call("1. Click the button") is None
+
+
+def test_slow_script_goes_on_instead_of_being_cut_off(tmp_path):
+    async def run():
+        tools = ScriptTools(tmp_path, patience_s=0.2)
+        s = await tools.begin(parse_tool_call("run_bash[name=long] echo early; sleep 0.6; echo late"))
+        res = await tools.finish(s)
+        assert "Still running as long" in res.stdout and "early" in res.stdout and s.running
+        assert "long: running" in tools.note()
+        tools.patience_s = 5
+        assert "late" in (await tools.finish(await tools.begin(parse_tool_call("wait_script long")))).stdout
+
+    asyncio.run(run())
+
+
+# ------------------------------------------------------------------ duties, parallel planner, several actions
+def test_duty_is_done_while_the_planner_thinks(tmp_path):
+    """Paul has to be fed also when Astra needs 20 seconds for something else."""
+    async def run():
+        llm = Models(['escalate "help"', "click 9 9", 'done "x"'], [
+            plan('set_duty paul every=2: press cmd+down && type "worm"\n1. Click 9 9'), forever,
+        ])
+        rt, did = make(tmp_path, llm)
+        task = begin(rt, "keep Paul alive")
+        await until(lambda: len(llm.slow_prompts) == 2)
+        assert "click 9 9" in did
+        assert "paul: every 2s" in llm.slow_prompts[1] and "Duty paul is set" in llm.slow_prompts[1]
+        await until(lambda: did.count('type "worm"') >= 2, timeout=6)
+        await rt.stop_current(reason="user_esc")
+        task.cancel()
+        n = len(did)
+        await asyncio.sleep(2.3)
+        assert len(did) == n, "a duty outlived its goal"
+        await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_duty_waits_for_its_window(tmp_path, monkeypatch):
+    async def run():
+        front = {"w": "Helium | Game"}
+        monkeypatch.setattr("skydive_agent.agent.runtime._front_window", lambda: front["w"])
+        llm = Models(['escalate "x"'], [plan('set_duty paul every=2: type "worm"'), plan(go=False)])
+        rt, did = make(tmp_path, llm)
+        llm.fast = ['escalate "x"', 'escalate "y"']
+        await rt.submit_text("play", wait=True)
+        front["w"] = "Mail | New message"
+        await asyncio.sleep(2.4)
+        assert 'type "worm"' not in did and "NOT DONE" in rt._duty_note()
+        front["w"] = "Helium | Game"
+        await until(lambda: 'type "worm"' in did, timeout=1)
+        await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_planner_checks_while_the_fast_model_works(tmp_path):
+    async def run():
+        gate = asyncio.Event()
+
+        async def slow_plan():
+            await gate.wait()
+            return plan("prefer the left door")
+
+        fast = [f"click {i} 1" for i in range(1, 9)]
+        llm = Models(fast, [slow_plan])
+
+        async def opened():
+            gate.set()
+            await asyncio.sleep(0.05)
+            return "click 50 50"
+
+        llm.fast += [opened, "click 60 60", 'done "x"']
+        rt, did = make(tmp_path, llm, parallel_planner=True, fast_burst_max_steps=3)
+        res = await rt.submit_text("doors", wait=True)
+        assert res["status"] == "completed"
+        assert "click 8 1" in did  # it never waited for the check that began at step 3
+        assert "KEEPS WORKING" in llm.slow_prompts[0]
+        assert "prefer the left door" in llm.fast_prompts[9]
+
+    asyncio.run(run())
+
+
+def test_script_from_a_background_check_is_run(tmp_path):
+    async def run():
+        async def pause():
+            await asyncio.sleep(0.05)
+            return "click 4 4"
+
+        llm = Models(["click 1 1", "click 2 2", pause, 'done "x"'], [plan("run_bash echo from-check"), plan("go on"), plan(done=True)])
+        rt, _ = make(tmp_path, llm, parallel_planner=True, fast_burst_max_steps=2)
+        assert (await rt.submit_text("x", wait=True))["status"] == "completed"
+        assert "from-check" in llm.slow_prompts[1]
+
+    asyncio.run(run())
+
+
+def test_repeating_the_same_kind_of_action_suggests_a_script(tmp_path):
+    async def run():
+        llm = Models([f"click {i} 1" for i in range(1, 7)] + ['done "x"'], [])
+        rt, _ = make(tmp_path, llm)
+        await rt.submit_text("aim trainer", wait=True)
+        assert "5 turns of `click` in a row" in llm.fast_prompts[5] and "in a row" not in llm.fast_prompts[4]
+
+    asyncio.run(run())
+
+
+def test_several_actions_in_one_turn(tmp_path):
+    async def run():
+        llm = Models(['click 1 1\nclick 2 2\nhotkey cmd+a\ntype "x"', 'done "x"'], [])
+        rt, did = make(tmp_path, llm)
+        await rt.submit_text("tiles", wait=True)
+        assert did[:4] == ["click 1 1", "click 2 2", "hotkey cmd+a", 'type "x"']
+
+    asyncio.run(run())

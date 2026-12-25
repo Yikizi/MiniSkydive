@@ -187,8 +187,9 @@ class AgentConfig:
     early_action_max_per_utterance: int = 5
     # Slow-model memory recall & controlled bash tool loop
     allow_slow_bash: bool = True
-    slow_bash_timeout_s: float = 30.0
-    slow_max_tool_rounds: int = 12
+    slow_bash_timeout_s: float = 20.0  # then a script goes on in the background and the planner gets its output so far
+    slow_max_tool_rounds: int = 0  # 0 = no limit
+    parallel_planner: bool = False  # routine planner checks run while the fast model keeps working
 
 
 @dataclass

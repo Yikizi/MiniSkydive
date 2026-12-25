@@ -11,6 +11,7 @@ import inspect
 import io
 import math
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
@@ -31,7 +32,7 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
-from ..actions.scripts import Script, ScriptTools, ToolCall, parse_tool_call
+from ..actions.scripts import Script, ScriptTools, ToolCall, parse_tool_call, split_plan
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
@@ -46,7 +47,44 @@ from .reflector import PostActionReflector
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _GOAL_MARK = re.compile(r"^\s*#\s*goal:\s*(keep|new|stop)\b", re.I | re.M)
 _PAUSED_GOAL_S = 600.0  # how long a goal that waits for the user can still be picked up
+_STREAK = 5  # turns in a row that do the same kind of thing before we suggest a script
 _STALL_CHECKS = 6  # planner checks in a row with the same screen and the same actions
+
+
+def _front_window() -> str:
+    """App and title of the window in front (macOS); empty when unknown."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        import Quartz as Q
+
+        opts = Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements
+        for w in Q.CGWindowListCopyWindowInfo(opts, Q.kCGNullWindowID) or []:
+            if w.get("kCGWindowLayer") == 0 and w.get("kCGWindowAlpha", 1) > 0:
+                return f"{w.get('kCGWindowOwnerName') or ''} | {w.get('kCGWindowName') or ''}"
+    except Exception:
+        pass
+    return ""
+
+
+@dataclass
+class Duty:
+    """Something that has to keep happening while the goal is open, whatever the models are busy with."""
+
+    name: str
+    every_s: float
+    body: str
+    commands: list[ActionCommand]
+    tool: ToolCall | None
+    window: str
+    last: float = field(default_factory=time.monotonic)
+    runs: int = 0
+    problem: str = ""
+
+    def describe(self) -> str:
+        ago = time.monotonic() - self.last
+        late = f"; NOT DONE for {ago:.0f}s: {self.problem}" if self.problem else ""
+        return f"- {self.name}: every {self.every_s:g}s, done {self.runs} times, last {ago:.0f}s ago{late}. It does: {self.body[:120]}"
 
 
 @dataclass
@@ -59,6 +97,7 @@ class OpenGoal:
     plan_current: bool = False  # False once the planner has started to replace the plan
     notes: list[str] = field(default_factory=list)
     script: Script | None = None  # the planner was waiting for this one
+    duties: dict[str, Duty] = field(default_factory=dict)
     touched: float = field(default_factory=time.monotonic)
 
     def prompt(self) -> str:
@@ -70,7 +109,7 @@ _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
 _FAST_OUTPUT = (
-    "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
+    "Emit every GUI command you can already decide from this screenshot (one if the next depends on its result), or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
 
@@ -138,7 +177,11 @@ class SkyDiveRuntime:
         self._user_request_count = 0
         self._active_watch_items: list[str] = []
         self._open_goal: OpenGoal | None = None
-        self.tools = ScriptTools(self.history.session_dir, default_limit_s=self.cfg.agent.slow_bash_timeout_s)
+        self.tools = ScriptTools(self.history.session_dir, patience_s=self.cfg.agent.slow_bash_timeout_s)
+        self._hands_free = asyncio.Event()  # nobody else is clicking or typing, so a duty may
+        self._hands_free.set()
+        self._duty_lock = asyncio.Lock()
+        self._duty_task: asyncio.Task[None] | None = None
         self.last_action_finished_at: float = 0.0
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
@@ -935,7 +978,94 @@ class SkyDiveRuntime:
 
     # ------------------------------------------------------------ core loop
     def _tools_note(self) -> str:
-        return self.tools.note() if self.cfg.agent.allow_slow_bash else ""
+        return (self.tools.note() if self.cfg.agent.allow_slow_bash else "") + self._duty_note()
+
+    def _duty_note(self) -> str:
+        duties = self._open_goal.duties.values() if self._open_goal is not None else ()
+        return "Duties the runtime does by itself:\n" + "\n".join(d.describe() for d in duties) + "\n" if duties else ""
+
+    def _busy_note(self) -> str:
+        """What the fast model has to know every turn: who else is using the mouse and keyboard."""
+        hands = [s.name for s in self.tools.runner.running() if s.hands]
+        busy = f"The script {', '.join(hands)} is using the mouse and keyboard now: only `wait` until it ends.\n" if hands else ""
+        return busy + self._duty_note()
+
+    def _set_duty(self, call: ToolCall, goal: OpenGoal) -> str:
+        tool = parse_tool_call(call.body)
+        commands: list[ActionCommand] = []
+        if tool is None:
+            for part in re.split(r"\s*&&\s*", call.body):
+                cmd = parse_action_line(part)
+                if cmd is None or cmd.verb in ("escalate", "done", "noop"):
+                    return f"Duty {call.name} NOT set: cannot read {part[:60]!r}."
+                commands.append(cmd)
+        elif tool.kind not in ("bash", "skill"):
+            return f"Duty {call.name} NOT set: a duty is executor commands or one run_skill."
+        goal.duties[call.name] = Duty(call.name, call.every_s, call.body, commands, tool, _front_window())
+        if self._duty_task is None or self._duty_task.done():
+            self._duty_task = asyncio.create_task(self._duty_loop())
+        return f"Duty {call.name} is set, every {call.every_s:g}s, first in {call.every_s:g}s."
+
+    async def _duty_loop(self) -> None:
+        """Covers the times when no turn of the main loop comes by: planning, scripts, waiting for the user."""
+        while (goal := self._open_goal) is not None and goal.duties:
+            if goal.status == "paused" and time.monotonic() - goal.touched > _PAUSED_GOAL_S:
+                goal.duties.clear()
+                return
+            if self._hands_free.is_set():
+                await self._run_due_duties()
+            await asyncio.sleep(0.2)
+
+    async def _run_due_duties(self) -> None:
+        goal = self._open_goal
+        if goal is None or not goal.duties:
+            return
+        async with self._duty_lock:
+            for duty in list(goal.duties.values()):
+                if time.monotonic() - duty.last < duty.every_s:
+                    continue
+                if any(s.hands for s in self.tools.runner.running()):
+                    duty.problem = "a script is using the mouse and keyboard"
+                    continue
+                if duty.window and (now := await asyncio.to_thread(_front_window)) != duty.window:
+                    duty.problem = f"{now[:60]!r} is in front instead of {duty.window[:60]!r}"
+                    continue
+                results: list[ActionResult] = []
+                if duty.tool is not None:
+                    begun = await self.tools.begin(duty.tool)
+                    res = await self.tools.finish(begun) if isinstance(begun, Script) else begun
+                    duty.problem = "" if res.exit_code == 0 else (res.stderr or "failed")[-120:]
+                else:
+                    for cmd in duty.commands:
+                        results.append(await self.executor.execute(cmd, self._latest_frame))
+                        await asyncio.sleep(0.03)
+                    duty.problem = next((r.error or "failed" for r in results if not r.ok), "")
+                duty.last, duty.runs = time.monotonic(), duty.runs + 1
+                print(f"[DUTY] {duty.name} #{duty.runs} {duty.problem or 'ok'}", flush=True)
+                self.history.log_actions(0, f"# duty {duty.name}: {duty.body}", results)
+
+    async def _quick(self, decision: ReflectionDecision, tracked: OpenGoal | None) -> ReflectionDecision:
+        """Do the bookkeeping lines at the top of a plan, and return the decision with the rest of it."""
+        if not self.cfg.agent.allow_slow_bash:
+            return decision
+        calls, rest = split_plan(decision.next_action_plan)
+        for call in calls:
+            if call.kind == "set_duty":
+                text = self._set_duty(call, tracked) if tracked is not None else "No open goal to set a duty for."
+            elif call.kind == "drop_duty":
+                had = tracked.duties.pop(call.name, None) if tracked is not None else None
+                text = f"Duty {call.name} dropped." if had else f"There is no duty {call.name}."
+            else:
+                res = await self.tools.begin(call)
+                assert isinstance(res, BashExecResult)
+                text = res.stdout or res.stderr
+            print(f"[PLAN] {text[:160]}", flush=True)
+            self.tools.notices.append(text)
+        if not calls:
+            return decision
+        if not rest and decision.should_continue:
+            rest = "Go on towards the goal."
+        return decision.model_copy(update={"next_action_plan": rest})
 
     @staticmethod
     def _carry_note(carry: OpenGoal | None) -> str:
@@ -967,6 +1097,13 @@ class SkyDiveRuntime:
         await self._emit("assistant.reply", step=step, text=text)
         self.history.log_actions(step, cmd.raw, [res])
 
+    async def _frame_after(self, res: BashExecResult) -> ScreenFrame | None:
+        """The planner should see what its script did instead of asking for a look first."""
+        if res.elapsed_ms < 300 or res.blocked:
+            return None
+        frame, _ = await self._capture_post_action_frame("after_script", fresh_after=time.time())
+        return frame
+
     async def _run_tool(
         self,
         call: ToolCall | None,
@@ -976,6 +1113,8 @@ class SkyDiveRuntime:
         attached: Script | None = None,
     ) -> BashExecResult:
         """Run one tool call, or go on waiting for a script that was running when the user spoke."""
+        if self._latest_frame is not None:
+            self.tools.screen = (self._latest_frame.width, self._latest_frame.height)
         if attached is None:
             assert call is not None
             await self._emit("bash.started", step=step, command=call.body or f"{call.kind} {call.name}")
@@ -1109,6 +1248,8 @@ class SkyDiveRuntime:
         stalled_checks = 0
         seen_bursts: list[str] = []
         checked_jpeg: bytes | None = None
+        bg_check: asyncio.Task[Any] | None = None  # a routine planner check that runs while Terra works
+        streak_kind, streak = "", 0
 
         def _detect_cycle(sigs: list[str]) -> int:
             """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
@@ -1124,6 +1265,10 @@ class SkyDiveRuntime:
                     break
                 step += 1
                 burst_steps += 1
+                if acted_any:
+                    self._hands_free.clear()
+                    async with self._duty_lock:  # let a duty that is running finish first
+                        pass
 
                 # ============================================================
                 # (a) FAST NO-COT ACTION PHASE (Closed Loop):
@@ -1244,6 +1389,12 @@ class SkyDiveRuntime:
                         self._live_stream_notes.clear()
                     self._live_speech_event.clear()
                     plan_line = f"Active plan from planner: {active_plan}\n" if active_plan else ""
+                    streak_note = (
+                        f"You have now done {streak} turns of `{streak_kind}` in a row. If more of the same is coming, or speed matters, "
+                        '`escalate "script: ..."` so that a script does it.\n'
+                        if streak >= _STREAK and streak % _STREAK == 0
+                        else ""
+                    )
                     res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
@@ -1254,7 +1405,7 @@ class SkyDiveRuntime:
                         f"Previous action: {pending_fast_summary}\n"
                         f"{motion_note}"
                         f"{post_action_stale_note}{stream_notes}"
-                        f"{plan_line}"
+                        f"{plan_line}{self._busy_note()}{streak_note}"
                         "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
                         + _FAST_OUTPUT
                     )
@@ -1300,6 +1451,7 @@ class SkyDiveRuntime:
                         f"Step: {step}{step_total}\n"
                         f"{think_update_note}"
                         f"{post_action_stale_note}{stream_notes}"
+                        f"{self._busy_note()}"
                         f"Execute the planner's next_action_plan: {active_plan}"
                         f"{recall_block}"
                         + _FAST_OUTPUT
@@ -1518,6 +1670,13 @@ class SkyDiveRuntime:
                 if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
                     await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
 
+                if acted_any:
+                    await self._run_due_duties()  # before the screenshot, so Terra sees what it did
+                kind = "+".join(dict.fromkeys(r.command.verb for r in step_results)) if had_gui_action else ""
+                if kind and kind != "wait":
+                    streak = streak + 1 if kind == streak_kind else 1
+                    streak_kind = kind
+
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
                 if had_gui_action and not (is_pure_wait and self._live_stream_frames):
@@ -1607,15 +1766,61 @@ class SkyDiveRuntime:
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
-                fast_stopped = (
+                must_stop = (
                     (not step_results)
                     or fast_emitted_done
                     or fast_escalated
                     or (not had_gui_action)
                     or repeated_same_action
-                    or (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps))
                     or (max_steps > 0 and step >= max_steps)
                 )
+                fast_stopped = must_stop or burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps)
+
+                # Routine checks do not hold up the work: the planner looks while Terra goes on, and its answer becomes the
+                # plan when it comes. Only a script it wants to run makes Terra wait.
+                ready: Any = None
+                if bg_check is not None and bg_check.done():
+                    ready, bg_check = (None if bg_check.cancelled() or bg_check.exception() else bg_check.result()), None
+                    if ready is not None:
+                        d = ready.decision = await self._quick(ready.decision, tracked)
+                        self.history.log_reflection(step, d, elapsed_ms=ready.elapsed_ms, reasoning_preview=ready.reasoning_content)
+                        if not d.should_continue or d.task_completed:
+                            active_plan = (
+                                "A planner check of a slightly older screen thinks the goal is complete"
+                                f"{' or waits for the user' if not d.task_completed else ''}. {d.next_action_plan} "
+                                "If the screen agrees, emit `done`; if not, go on."
+                            )
+                            ready = None
+                        elif parse_recall_directive(d.next_action_plan) is None and (
+                            not self.cfg.agent.allow_slow_bash or parse_tool_call(d.next_action_plan) is None
+                        ):
+                            active_plan = d.next_action_plan
+                            if tracked is not None:
+                                tracked.plan, tracked.plan_current = active_plan, True
+                            await self._emit(
+                                "reflection.json", step=step, decision=d.model_dump(), elapsed_ms=round(ready.elapsed_ms, 1),
+                                usage=ready.usage, has_reasoning=False,
+                            )
+                            ready = None
+                if ready is not None:
+                    fast_stopped = True
+                elif fast_stopped and not must_stop and self.cfg.agent.parallel_planner and not proactive_watch:
+                    if bg_check is None:
+                        bg_check = asyncio.create_task(
+                            self.reflector.evaluate(
+                                goal=goal,
+                                step=step,
+                                action_results=list(burst_action_results),
+                                memory=self.memory,
+                                post_action_frame=post_frame or self._latest_frame,
+                                history_path=str(self.history.history_path),
+                                context_note=self._tools_note(),
+                                background=True,
+                            )
+                        )
+                    burst_steps = 0
+                    burst_action_results = []
+                    fast_stopped = False
 
                 if not fast_stopped:
                     # Keep running in the ultra-fast no-CoT closed loop until Fast finishes, loops, or hits burst cap!
@@ -1745,6 +1950,11 @@ class SkyDiveRuntime:
 
                 if tracked is not None:
                     tracked.plan_current = False
+                if bg_check is not None:
+                    bg_check.cancel()
+                    await asyncio.gather(bg_check, return_exceptions=True)
+                    bg_check = None
+                self._hands_free.set()
                 burst_signature = "|".join(r.command.raw.strip().lower() for r in burst_action_results)
                 think_captured_frames: list[ScreenFrame] = []
                 think_stop = asyncio.Event()
@@ -1792,7 +2002,7 @@ class SkyDiveRuntime:
                         (parse_tool_call(str(r.command.args.get("text") or "")) for r in step_results if r.command.verb == "escalate"),
                         None,
                     )
-                    if direct is not None and (direct.kind != "skill" or not self.cfg.agent.allow_slow_bash):
+                    if direct is not None and (direct.kind != "skill" or not self.cfg.agent.allow_slow_bash or ready is not None):
                         direct = None
                     used_tool = attached is not None or direct is not None
                     if used_tool:
@@ -1805,7 +2015,10 @@ class SkyDiveRuntime:
                             bash_result=tool_res,
                             tool_index=0,
                             context_note=self._tools_note(),
+                            frame=await self._frame_after(tool_res),
                         )
+                    elif ready is not None:
+                        report = ready
                     else:
                         report = await self.reflector.evaluate(
                             goal=goal,
@@ -1831,18 +2044,20 @@ class SkyDiveRuntime:
 
                     decision = report.decision
                     self._last_reflection = decision
-                    self.history.log_reflection(
-                        step,
-                        decision,
-                        elapsed_ms=report.elapsed_ms,
-                        reasoning_preview=report.reasoning_content,
-                    )
+                    if ready is None:
+                        self.history.log_reflection(
+                            step,
+                            decision,
+                            elapsed_ms=report.elapsed_ms,
+                            reasoning_preview=report.reasoning_content,
+                        )
+                        decision = await self._quick(decision, tracked)
 
                     # Slow-model tool loop: supports BOTH interval history recall (actions + screenshots)
                     # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
                     tool_rounds = 0
-                    max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
-                    while decision.should_continue and tool_rounds < max_tool_rounds:
+                    max_tool_rounds = int(self.cfg.agent.slow_max_tool_rounds)
+                    while decision.should_continue and (max_tool_rounds <= 0 or tool_rounds < max_tool_rounds):
                         recall_req = parse_recall_directive(decision.next_action_plan)
                         call = (
                             parse_tool_call(decision.next_action_plan)
@@ -1891,6 +2106,7 @@ class SkyDiveRuntime:
                                 bash_result=bash_res,
                                 tool_index=tool_rounds,
                                 context_note=self._tools_note(),
+                                frame=await self._frame_after(bash_res),
                             )
                         if report.evicted_before_call:
                             st = self.memory.stats()
@@ -1903,6 +2119,7 @@ class SkyDiveRuntime:
                             elapsed_ms=report.elapsed_ms,
                             reasoning_preview=report.reasoning_content,
                         )
+                        decision = await self._quick(decision, tracked)
                 finally:
                     think_stop.set()
                     think_recorder.cancel()
@@ -2048,7 +2265,10 @@ class SkyDiveRuntime:
                 "context": self.memory.stats(),
             }
         finally:
+            if bg_check is not None:
+                bg_check.cancel()
             if acted_any:
+                self._hands_free.set()
                 self.last_action_finished_at = time.monotonic()
             self._state = "idle"
             self._current_goal = None
@@ -2058,6 +2278,10 @@ class SkyDiveRuntime:
                 self._partial_requeue_task = asyncio.create_task(self.submit_partial_speech(queued, wait=False))
 
     async def aclose(self) -> None:
+        self._open_goal = None
+        if self._duty_task is not None:
+            self._duty_task.cancel()
+            await asyncio.gather(self._duty_task, return_exceptions=True)
         await self.tools.runner.stop_all()
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()

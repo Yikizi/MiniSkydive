@@ -29,7 +29,6 @@ from .bash_tool import (
 )
 
 MAX_OUTPUT_BYTES = 64_000
-MAX_FOREGROUND_S = 600.0
 KILL_GRACE_S = 0.4
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
@@ -41,8 +40,9 @@ class Script:
     command: str
     keep: bool = False
     background: bool = False
-    limit_s: float | None = 30.0
+    limit_s: float | None = None
     skill: str = ""
+    hands: bool = False  # it moves the mouse or types
     started: float = field(default_factory=time.perf_counter)
     proc: Any = None
     out: bytearray = field(default_factory=bytearray)
@@ -98,6 +98,7 @@ def _signal_group(pid: int, sig: int) -> bool:
 class ScriptRunner:
     def __init__(self) -> None:
         self._scripts: list[Script] = []
+        self._count = 0
         self._leftover: set[int] = set()  # groups whose shell ended while a child it started did not
 
     async def start(
@@ -108,11 +109,13 @@ class ScriptRunner:
         name: str = "",
         keep: bool = False,
         background: bool = False,
-        limit_s: float | None = 30.0,
+        limit_s: float | None = None,
         env: dict[str, str] | None = None,
         skill: str = "",
+        hands: bool = False,
     ) -> Script:
-        script = Script(name or f"script-{len(self._scripts) + 1}", command, keep, background, limit_s, skill)
+        self._count += 1
+        script = Script(name or f"script-{self._count}", command, keep, background, limit_s, skill, hands)
         group = {} if sys.platform == "win32" else {"start_new_session": True}
         script.proc = await asyncio.create_subprocess_shell(
             command,
@@ -200,7 +203,8 @@ class ScriptRunner:
                 continue
             if s.running:
                 kind = "kept running until stopped" if s.keep else "ends with this task"
-                lines.append(f"- {s.name}: running for {time.perf_counter() - s.started:.0f}s ({kind})")
+                busy = "; it is using the mouse and keyboard, so do not click or type until it ends" if s.hands else ""
+                lines.append(f"- {s.name}: running for {time.perf_counter() - s.started:.0f}s ({kind}{busy})")
             elif not s.reported:
                 s.reported = True
                 tail = decode_process_output(bytes(s.out or s.err)).strip()[-300:]
@@ -305,12 +309,15 @@ class ToolCall:
     keep: bool = False
     background: bool = False
     limit_s: float | None = None
+    hands: bool = False
+    every_s: float = 0.0
 
 
 _RUN = re.compile(r"^(run_bash|bash|run_skill)\[([^\]\n]*)\]\s+(.+)$", re.I | re.S)
 _SKILL = re.compile(r"^run_skill\s+(.+)$", re.I | re.S)
 _SAVE = re.compile(r"^save_skill\s+([\w-]+)\s*:?\s*(.*)$", re.I | re.S)
-_ONE = re.compile(r"^(show_skill|stop_script|check_script)\s+([\w-]+)\s*$", re.I)
+_DUTY = re.compile(r"^set_duty\s+([\w-]+)\s+every=(\d+(?:\.\d+)?)s?\s*:?\s*(.+)$", re.I | re.S)
+_ONE = re.compile(r"^(show_skill|stop_script|check_script|wait_script|drop_duty)\s+([\w-]+)\s*$", re.I)
 
 
 def _options(text: str) -> dict[str, Any]:
@@ -322,11 +329,13 @@ def _options(text: str) -> dict[str, Any]:
             opts["keep"] = opts["background"] = True
         elif key == "background":
             opts["background"] = True
+        elif key == "hands":
+            opts["hands"] = True
         elif key == "name" and _NAME.match(value.lower()):
             opts["name"] = value.lower()
         elif key == "timeout":
             with suppress(ValueError):
-                opts["limit_s"] = min(MAX_FOREGROUND_S, max(1.0, float(value.rstrip("s"))))
+                opts["limit_s"] = max(1.0, float(value.rstrip("s")))
     return opts
 
 
@@ -344,24 +353,52 @@ def parse_tool_call(plan: str) -> ToolCall | None:
         return ToolCall("bash", body=cmd, **opts)
     if m := _SAVE.match(text):
         return ToolCall("save", body=m.group(2).strip().strip('"'), name=m.group(1).lower())
+    if m := _DUTY.match(text):
+        return ToolCall("set_duty", body=m.group(3).strip(), name=m.group(1).lower(), every_s=max(2.0, float(m.group(2))))
     if m := _ONE.match(text):
+        if m.group(1).lower() == "drop_duty":
+            return ToolCall("drop_duty", name=m.group(2).lower())
         return ToolCall(m.group(1).lower().split("_")[0], name=m.group(2).lower())
     return None
+
+
+def split_plan(plan: str) -> tuple[list[ToolCall], str]:
+    """Take bookkeeping lines (save, stop, duties) off the top of a plan. What is left is the plan itself."""
+    lines = (plan or "").strip().splitlines()
+    calls: list[ToolCall] = []
+    while lines:
+        call = parse_tool_call(lines[0]) if re.match(r"\s*(save_skill|stop_script|set_duty|drop_duty)\b", lines[0], re.I) else None
+        if call is None:
+            break
+        calls.append(call)
+        lines.pop(0)
+    return calls, "\n".join(lines).strip()
 
 
 class ScriptTools:
     """Carries out the planner's tool calls."""
 
-    def __init__(self, cwd: str | Path, *, default_limit_s: float = 30.0):
+    def __init__(self, cwd: str | Path, *, patience_s: float = 30.0):
         self.cwd = Path(cwd)
-        self.default_limit_s = default_limit_s
+        self.patience_s = patience_s  # then a script goes on in the background; it is not cut off
+        self.screen: tuple[int, int] = (0, 0)
+        self.notices: list[str] = []
         self.runner = ScriptRunner()
         self.skills = SkillStore(self.cwd / "skills")
         self._last_ok = ""
         self._ok: dict[str, str] = {}  # by the name the planner gave the script
 
     def note(self) -> str:
-        return self.runner.describe() + self.skills.describe()
+        news, self.notices = self.notices, []
+        return "".join(f"{n}\n" for n in news) + self.runner.describe() + self.skills.describe()
+
+    def _env(self) -> dict[str, str]:
+        """`$PY` with `hands` importable, in the coordinates of the screenshots."""
+        lib = str(Path(__file__).resolve().parent.parent / "script_lib")
+        env = {"PY": sys.executable, "PYTHONPATH": lib, "PYTHONDONTWRITEBYTECODE": "1"}
+        if self.screen[0]:
+            env["HANDS_W"], env["HANDS_H"] = str(self.screen[0]), str(self.screen[1])
+        return env
 
     def _say(self, call: ToolCall, text: str, *, ok: bool = True) -> BashExecResult:
         what = f"{call.kind} {call.name or call.body}".strip()
@@ -391,6 +428,8 @@ class ScriptTools:
         script = self.runner.find(call.name)
         if script is None:
             return self._say(call, "No such script.", ok=False)
+        if call.kind == "wait" and script.running:
+            return script
         if not script.running:
             script.reported = True
         res = script.result()
@@ -398,23 +437,24 @@ class ScriptTools:
         return self._say(call, f"{state}\n{(res.stdout + res.stderr)[-4000:]}")
 
     async def _run(self, call: ToolCall) -> Script | BashExecResult:
-        command, env, skill_name = normalize_bash_command(call.body), None, ""
+        command, env, skill_name = normalize_bash_command(call.body), self._env(), ""
         checked = command
         if call.kind == "skill":
             skill_name, _, args = call.body.partition(" ")
             skill = self.skills.get(skill_name)
             if skill is None:
                 return self._say(call, f"No skill named {skill_name}.", ok=False)
-            command, env = self.skills.command(skill, args), {"SKILL_DIR": str(skill.path.parent)}
+            command = self.skills.command(skill, args)
+            env["SKILL_DIR"] = str(skill.path.parent)
             checked = f"{skill.path.read_text(encoding='utf-8')}\n{args}"
         if reason := check_bash_safety(checked):
             return BashExecResult(command, -1, "", reason, 0.0, blocked=True, block_reason=reason)
         if call.name and (old := self.runner.find(call.name)) is not None and old.running:
             return self._say(call, f"{call.name} is already running; stop it first or use another name.", ok=False)
-        limit = call.limit_s or (None if call.keep else MAX_FOREGROUND_S if call.background else self.default_limit_s)
         script = await self.runner.start(
             command, cwd=self.cwd, name=call.name, keep=call.keep, background=call.background,
-            limit_s=limit, env=env, skill=skill_name,
+            limit_s=call.limit_s, env=env, skill=skill_name,
+            hands=call.hands or "from hands import" in checked or "import hands" in checked,
         )
         if not call.background:
             return script
@@ -426,6 +466,17 @@ class ScriptTools:
         return self._say(call, f"{script.name} is running in the background {kind}.")
 
     async def finish(self, script: Script) -> BashExecResult:
+        with suppress(TimeoutError):
+            await asyncio.wait_for(script.finished.wait(), timeout=self.patience_s)
+        if script.running:
+            script.background = True
+            so_far = script.result()
+            return BashExecResult(
+                script.command, 0,
+                f"Still running as {script.name}; it goes on. `wait_script {script.name}`, `check_script {script.name}` or "
+                f"`stop_script {script.name}`.\nOutput so far:\n{so_far.stdout[-3000:]}",
+                so_far.stderr[-1000:], so_far.elapsed_ms,
+            )
         res = await self.runner.wait(script)
         ok = res.exit_code == 0 and not res.timed_out
         if script.skill:

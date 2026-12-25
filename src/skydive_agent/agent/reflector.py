@@ -40,6 +40,13 @@ def parse_reflection_json(raw: str) -> ReflectionDecision:
     return ReflectionDecision.model_validate(obj)
 
 
+_BACKGROUND = (
+    "The fast executor KEEPS WORKING while you think, so the screen will have moved on when it reads this. Give direction that "
+    "stays right (what matters next, what it gets wrong, limits, facts you worked out), not coordinates for the next click. "
+    "If a script would do this better, answer with `run_bash ...` or `run_skill ...`; the executor then waits for it.\n"
+)
+
+
 @dataclass
 class ProactiveStateCleanup:
     resolved_items: list[str]
@@ -86,6 +93,7 @@ class PostActionReflector:
         session_index: str = "",
         frame_warning: str = "",
         context_note: str = "",
+        background: bool = False,
     ) -> ReflectionReport:
         executed = "\n".join(
             f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
@@ -125,6 +133,7 @@ class PostActionReflector:
             f"{bounds_note}"
             f"{loop_block}"
             f"{context_note}"
+            f"{_BACKGROUND if background else ''}"
             "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) is truly achieved. "
             "If you need earlier interactions/screenshots or local shell info, invoke `recall_history ...` or `run_bash ...` in next_action_plan. "
             "Otherwise write a clear ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step). "
@@ -136,6 +145,7 @@ class PostActionReflector:
             frame=post_action_frame,
             extra_frames=None,
             tag_prefix=f"reflect_step_{step}",
+            background=background,
         )
 
     async def evaluate_with_recall(
@@ -178,6 +188,7 @@ class PostActionReflector:
         bash_result: BashExecResult,
         tool_index: int = 1,
         context_note: str = "",
+        frame: ScreenFrame | None = None,
     ) -> ReflectionReport:
         """Feed slow-model bash stdout/stderr/exit_code back into the shared append-only memory."""
         bash_prompt = (
@@ -187,6 +198,7 @@ class PostActionReflector:
             f"[BASH TOOL RESULT]\n"
             f"{bash_result.format_text()}\n"
             f"{context_note}"
+            f"{'The attached screenshot shows the screen after it.' if frame is not None else ''}\n"
             "Use the command result above to decide whether the goal is now complete, invoke another `run_bash ...` / `recall_history ...`, "
             "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
             "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
@@ -194,7 +206,7 @@ class PostActionReflector:
         return await self._run_reflect_turn(
             prompt=bash_prompt,
             memory=memory,
-            frame=None,
+            frame=frame,
             extra_frames=None,
             tag_prefix=f"reflect_bash_{tool_index}_step_{step}",
         )
@@ -245,18 +257,26 @@ class PostActionReflector:
         frame: ScreenFrame | None,
         extra_frames: list[ScreenFrame] | None,
         tag_prefix: str,
+        background: bool = False,
     ) -> ReflectionReport:
         # Append directly onto the shared multi-turn memory -> 100% prefix hit with the preceding call!
-        evicted = memory.append_user(
-            prompt,
-            frame=frame,
-            extra_frames=extra_frames,
-            tag=f"{tag_prefix}_prompt",
-        )
-        messages = memory.messages()
+        # A background check must not write into the conversation the fast model is adding to at the same time.
+        evicted = False
+        if background:
+            messages = memory.messages_with_ephemeral_user(prompt, frame=frame, extra_frames=extra_frames)
+        else:
+            evicted = memory.append_user(
+                prompt,
+                frame=frame,
+                extra_frames=extra_frames,
+                tag=f"{tag_prefix}_prompt",
+            )
+            messages = memory.messages()
         try:
             res: LLMCallResult = await self.llm.reflect_low_thinking(messages)
         except BaseException:
+            if background:
+                raise
             # Preserve strict alternation, JSON protocol consistency, and 100% KV-cache prefix alignment on cancel
             interrupted_json = json.dumps(
                 {
@@ -287,7 +307,8 @@ class PostActionReflector:
 
         # Append the reflection JSON reply verbatim so the next fast-action call reuses 100% of this KV cache!
         reply_to_store = res.content.strip() or decision.model_dump_json()
-        memory.append_assistant(reply_to_store, tag=f"{tag_prefix}_reply")
+        if not background:
+            memory.append_assistant(reply_to_store, tag=f"{tag_prefix}_reply")
 
         return ReflectionReport(
             decision=decision,

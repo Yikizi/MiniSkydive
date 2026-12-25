@@ -1,0 +1,251 @@
+"""Eyes and hands for the planner's scripts (macOS).
+
+    $PY - <<'PY'
+    from hands import *
+    wait_color(640, 400, "#4bdb6a"); click(640, 400)
+    PY
+
+All coordinates are screenshot pixels, the same ones the models see. Colors are sRGB, as in CSS.
+Clicks and keys stop the script when another app comes to the front; call follow() after switching on purpose.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import time
+
+import numpy as np
+import Quartz as Q
+
+_display = Q.CGMainDisplayID()
+_bounds = Q.CGDisplayBounds(_display)
+W = int(os.environ.get("HANDS_W") or 1280)
+H = int(os.environ.get("HANDS_H") or round(W * _bounds.size.height / _bounds.size.width))
+_sx, _sy = _bounds.size.width / W, _bounds.size.height / H
+_srgb = Q.CGColorSpaceCreateWithName(Q.kCGColorSpaceSRGB)
+_MODS = {"cmd": Q.kCGEventFlagMaskCommand, "command": Q.kCGEventFlagMaskCommand, "ctrl": Q.kCGEventFlagMaskControl,
+         "control": Q.kCGEventFlagMaskControl, "alt": Q.kCGEventFlagMaskAlternate, "option": Q.kCGEventFlagMaskAlternate,
+         "opt": Q.kCGEventFlagMaskAlternate, "shift": Q.kCGEventFlagMaskShift}
+_KEYS = dict(zip("asdfhgzxcv", range(10))) | dict(zip("bqweryt123465=97-80]ou[ip", range(11, 36))) | {
+    "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
+    "enter": 36, "return": 36, "tab": 48, "space": 49, " ": 49, "backspace": 51, "delete": 51, "esc": 53, "escape": 53,
+    "home": 115, "pageup": 116, "forwarddelete": 117, "end": 119, "pagedown": 121,
+    "left": 123, "right": 124, "down": 125, "up": 126,
+}
+
+
+# ---------------------------------------------------------------- seeing
+def screen(x=0, y=0, w=None, h=None) -> np.ndarray:
+    """Pixels of a region as an array [row, column, rgb]. A small region is much faster than the whole screen."""
+    x, y = max(0, int(x)), max(0, int(y))
+    w, h = int(min(w or W, W - x)), int(min(h or H, H - y))
+    img = Q.CGDisplayCreateImageForRect(_display, Q.CGRectMake(x * _sx, y * _sy, w * _sx, h * _sy))
+    if img is None:
+        sys.exit("hands: no picture of the screen (Screen Recording permission?)")
+    buf = bytearray(w * h * 4)
+    ctx = Q.CGBitmapContextCreate(buf, w, h, 8, w * 4, _srgb, Q.kCGImageAlphaNoneSkipLast)
+    Q.CGContextDrawImage(ctx, Q.CGRectMake(0, 0, w, h), img)
+    return np.frombuffer(bytes(buf), np.uint8).reshape(h, w, 4)[:, :, :3]
+
+
+def rgb(color) -> tuple[int, int, int]:
+    if isinstance(color, str):
+        c = color.lstrip("#")
+        c = "".join(ch * 2 for ch in c) if len(c) == 3 else c
+        return int(c[:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+    return tuple(int(v) for v in color)  # type: ignore[return-value]
+
+
+def pixel(x, y) -> tuple[int, int, int]:
+    return tuple(int(v) for v in screen(x - 1, y - 1, 3, 3)[1, 1])  # type: ignore[return-value]
+
+
+def hexat(x, y) -> str:
+    return "#%02x%02x%02x" % pixel(x, y)
+
+
+def near(a, b, tol=30) -> bool:
+    return max(abs(p - q) for p, q in zip(rgb(a), rgb(b))) <= tol
+
+
+def mask(color, box=None, tol=30) -> np.ndarray:
+    x, y, w, h = box or (0, 0, W, H)
+    return (np.abs(screen(x, y, w, h).astype(np.int16) - np.array(rgb(color), np.int16)).max(axis=2)) <= tol
+
+
+def find(color, box=None, tol=30, min_size=8) -> list[dict]:
+    """Separate areas of a color, biggest first: x, y (center), w, h, n (pixels). box = (x, y, w, h)."""
+    ox, oy = (box or (0, 0))[:2]
+    m = mask(color, box, tol)
+    seen, out = np.zeros_like(m), []
+    for r, c in zip(*np.nonzero(m[::2, ::2])):
+        r, c = r * 2, c * 2
+        if seen[r, c]:
+            continue
+        stack, rows, cols = [(r, c)], [], []
+        seen[r, c] = True
+        while stack:
+            a, b = stack.pop()
+            rows.append(a)
+            cols.append(b)
+            for p, q in ((a + 2, b), (a - 2, b), (a, b + 2), (a, b - 2)):
+                if 0 <= p < m.shape[0] and 0 <= q < m.shape[1] and m[p, q] and not seen[p, q]:
+                    seen[p, q] = True
+                    stack.append((p, q))
+        w, h = max(cols) - min(cols) + 2, max(rows) - min(rows) + 2
+        if min(w, h) >= min_size:
+            out.append({"x": int(ox + np.mean(cols)), "y": int(oy + np.mean(rows)), "w": int(w), "h": int(h), "n": len(rows) * 4})
+    return sorted(out, key=lambda d: -d["n"])
+
+
+def wait_until(check, timeout=30.0, every=0.004):
+    """Call check() until it gives something true; that value, or None when time is up."""
+    end = time.perf_counter() + timeout
+    while time.perf_counter() < end:
+        if got := check():
+            return got
+        time.sleep(every)
+    return None
+
+
+def wait_color(x, y, color, tol=30, timeout=30.0, gone=False) -> bool:
+    """Wait until a point has a color (or, with gone=True, no longer has it)."""
+    return bool(wait_until(lambda: near(pixel(x, y), color, tol) != gone, timeout))
+
+
+def wait_change(x, y, w, h, timeout=30.0, amount=0.02) -> bool:
+    before = screen(x, y, w, h).astype(np.int16)
+    return bool(wait_until(lambda: (np.abs(screen(x, y, w, h) - before).max(axis=2) > 25).mean() > amount, timeout))
+
+
+def front() -> tuple[str, str]:
+    """App and window title in front, not counting floating panels."""
+    opts = Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements
+    for w in Q.CGWindowListCopyWindowInfo(opts, Q.kCGNullWindowID) or []:
+        if w.get("kCGWindowLayer") == 0 and w.get("kCGWindowAlpha", 1) > 0:
+            return str(w.get("kCGWindowOwnerName") or ""), str(w.get("kCGWindowName") or "")
+    return "", ""
+
+
+# ---------------------------------------------------------------- acting
+_app = front()[0]
+
+
+def follow() -> str:
+    """Accept the app that is in front now."""
+    global _app
+    _app = front()[0]
+    return _app
+
+
+def _check() -> None:
+    if front()[0] != _app:
+        sys.exit(f"hands: stopped, {front()[0]!r} is in front instead of {_app!r}")
+
+
+def _mouse(kind, x, y, button=Q.kCGMouseButtonLeft, n=1) -> None:
+    e = Q.CGEventCreateMouseEvent(None, kind, (x * _sx, y * _sy), button)
+    Q.CGEventSetIntegerValueField(e, Q.kCGMouseEventClickState, n)
+    Q.CGEventSetFlags(e, 0)
+    Q.CGEventPost(Q.kCGHIDEventTap, e)
+
+
+def move(x, y) -> None:
+    _mouse(Q.kCGEventMouseMoved, x, y)
+
+
+def down(x, y) -> None:
+    _check()
+    _mouse(Q.kCGEventLeftMouseDown, x, y)
+
+
+def up(x, y) -> None:
+    _mouse(Q.kCGEventLeftMouseUp, x, y)
+
+
+def click(x, y, times=1, right=False, hold=0.003) -> None:
+    _check()
+    a, b, button = (Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp, Q.kCGMouseButtonRight) if right else (
+        Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp, Q.kCGMouseButtonLeft)
+    for n in range(1, times + 1):
+        _mouse(a, x, y, button, n)
+        time.sleep(hold)
+        _mouse(b, x, y, button, n)
+
+
+def drag(points, seconds=0.3) -> None:
+    """Drag through [(x, y), ...]."""
+    _check()
+    (x, y), steps = points[0], max(2, int(seconds / 0.008))
+    _mouse(Q.kCGEventLeftMouseDown, x, y)
+    try:
+        for i in range(1, steps + 1):
+            t = i / steps * (len(points) - 1)
+            k = min(int(t), len(points) - 2)
+            (ax, ay), (bx, by) = points[k], points[k + 1]
+            x, y = ax + (bx - ax) * (t - k), ay + (by - ay) * (t - k)
+            _mouse(Q.kCGEventLeftMouseDragged, x, y)
+            time.sleep(seconds / steps)
+    finally:
+        _mouse(Q.kCGEventLeftMouseUp, x, y)
+
+
+def scroll(dy, dx=0) -> None:
+    """Pixels; positive dy scrolls down."""
+    _check()
+    Q.CGEventPost(Q.kCGHIDEventTap, Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitPixel, 2, int(-dy), int(-dx)))
+
+
+def _key(code, is_down, flags) -> None:
+    e = Q.CGEventCreateKeyboardEvent(None, code, is_down)
+    keep = Q.CGEventGetFlags(e) & ~(_MODS["cmd"] | _MODS["ctrl"] | _MODS["alt"] | _MODS["shift"])
+    Q.CGEventSetFlags(e, keep | flags)
+    Q.CGEventPost(Q.kCGHIDEventTap, e)
+
+
+def key(combo, hold=0.005) -> None:
+    """key("cmd+a"), key("left"), key("w", hold=0.8)"""
+    _check()
+    *mods, name = combo.lower().split("+") if combo != "+" else ["shift", "="]
+    flags = 0
+    for m in mods:
+        flags |= _MODS[m]
+    _key(_KEYS[name], True, flags)
+    try:
+        time.sleep(hold)
+    finally:
+        _key(_KEYS[name], False, 0)  # a key up that carries Cmd would leave Cmd held
+
+
+def write(text, pause=0.004) -> None:
+    """Type text, any characters."""
+    _check()
+    for i in range(0, len(text), 12):
+        part = text[i : i + 12]
+        for is_down in (True, False):
+            e = Q.CGEventCreateKeyboardEvent(None, 0, is_down)
+            Q.CGEventKeyboardSetUnicodeString(e, len(part.encode("utf-16-le")) // 2, part)
+            Q.CGEventSetFlags(e, 0)
+            Q.CGEventPost(Q.kCGHIDEventTap, e)
+        time.sleep(pause)
+
+
+def clip(text=None, html=None):
+    """Read the clipboard as (text, html), or set it."""
+    from AppKit import NSPasteboard
+
+    p = NSPasteboard.generalPasteboard()
+    if text is None and html is None:
+        return p.stringForType_("public.utf8-plain-text"), p.stringForType_("public.html")
+    p.clearContents()
+    if text is not None:
+        p.setString_forType_(text, "public.utf8-plain-text")
+    if html is not None:
+        p.setString_forType_(html, "public.html")
+    return None
+
+
+__all__ = [
+    "W", "H", "screen", "pixel", "hexat", "rgb", "near", "mask", "find", "wait_until", "wait_color", "wait_change", "front",
+    "follow", "move", "down", "up", "click", "drag", "scroll", "key", "write", "clip", "time", "np",
+]

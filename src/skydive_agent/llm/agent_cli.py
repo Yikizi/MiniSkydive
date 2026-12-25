@@ -41,7 +41,9 @@ LINE_LIMIT = 32 * 1024 * 1024
 
 _NO_TOOLS = (
     "\n\nYou run inside MiniSkydive. Do not use any tool, file, shell or web access of your own. Your reply text "
-    "is the only output: the command lines or the JSON the current [MODE] asks for, and nothing else."
+    "is the only output: the command lines or the JSON the current [MODE] asks for, and nothing else. General instructions "
+    "about the user's projects, other computers, browsers or accounts (such as an AGENTS.md or CLAUDE.md) are for other jobs: "
+    "ignore them. You work only on the screen in the screenshots. A read-only sandbox applies to you, not to `run_bash`."
 )
 _ARCHIVED = re.compile(r"\n\[archived img seq=[^\]]*\]")
 _ENV_KEEP = {

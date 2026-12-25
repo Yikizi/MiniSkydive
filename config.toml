@@ -88,5 +88,6 @@ early_action_min_chars = 3
 early_action_max_per_utterance = 5
 # Slow-model memory interval recall & controlled bash tool
 allow_slow_bash = true
-slow_bash_timeout_s = 30.0
-slow_max_tool_rounds = 12
+slow_bash_timeout_s = 20.0  # not a limit: after this a script goes on in the background
+slow_max_tool_rounds = 0  # 0 = no limit
+parallel_planner = true  # routine checks run while the fast model keeps working
