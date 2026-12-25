@@ -83,6 +83,22 @@ struct MiniSkydiveKitTests {
         #expect(abs(pt.y - 478.0) < 0.01)
     }
 
+    @Test("Typed text never carries a modifier")
+    func typedTextHasNoFlags() {
+        let events = QuartzActionExecutor.textEvents(Array("Save".utf16))
+        #expect(events.map(\.type) == [.keyDown, .keyUp])
+        #expect(events.allSatisfy { $0.flags.isDisjoint(with: QuartzActionExecutor.modifierFlags) })
+    }
+
+    @Test("A shortcut's key up drops the modifier, and plain keys keep only the bits macOS sets")
+    func pressFlags() {
+        let mods = QuartzActionExecutor.modifierFlags
+        let cmdA = QuartzActionExecutor.pressEvents(code: 0, modifiers: .maskCommand)
+        #expect(cmdA.map { $0.flags.intersection(mods) } == [.maskCommand, []])
+        let left = QuartzActionExecutor.pressEvents(code: 123, modifiers: [])
+        #expect(left.allSatisfy { $0.flags.isDisjoint(with: mods) && $0.flags.contains([.maskSecondaryFn, .maskNumericPad]) })
+    }
+
     @Test("FrameDiffEstimator detects localized visual change bounding rect")
     func frameDiffRectDetection() {
         let gridW = 16

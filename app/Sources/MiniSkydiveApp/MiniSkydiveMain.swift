@@ -33,6 +33,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var floatingPanel: FloatingBarPanel?
+    private var barGuard: OwnBarGuard?
     private var settingsWindow: NSWindow?
     private var historyWindow: NSWindow?
     private var editKeyMonitor: Any?
@@ -248,6 +249,9 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         panel.setFrame(rect, display: true)
         panel.orderFrontRegardless()
         self.floatingPanel = panel
+        let barGuard = OwnBarGuard(panel: panel, isHiddenFromModel: { [vm] in !vm.letModelSeeOwnWindow })
+        barGuard.attach(to: vm.session.executor)
+        self.barGuard = barGuard
     }
 
     private func resizeFloatingPanel(toHeight targetHeight: CGFloat) {

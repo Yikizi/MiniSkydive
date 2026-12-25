@@ -7,6 +7,7 @@ import math
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
@@ -227,6 +228,75 @@ class CallbackExecutor:
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         return await self._fn(cmd, frame)
+
+
+class ClipboardPaste:
+    """Paste text through the clipboard and give the user's clipboard back, whatever it held.
+
+    The target app reads the clipboard some time after Cmd+V arrives, and nothing tells us when. So the old
+    contents come back after a second in the background, and only if nobody copied something else meanwhile.
+    """
+
+    RESTORE_AFTER_S = 1.0
+
+    def __init__(self, pasteboard: Any = None) -> None:
+        self._pb = pasteboard
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+        self._saved: list[dict[str, Any]] = []
+        self._ours = -1  # the clipboard's change count right after our own write
+
+    def _board(self) -> Any:
+        if self._pb is None:
+            from AppKit import NSPasteboard
+
+            self._pb = NSPasteboard.generalPasteboard()
+        return self._pb
+
+    def paste(self, text: str, press_paste: Callable[[], None]) -> None:
+        with self._lock:
+            pb = self._board()
+            if self._timer is not None:
+                self._timer.cancel()
+            if self._timer is None or pb.changeCount() != self._ours:
+                self._saved = [
+                    {t: data for t in item.types() if (data := item.dataForType_(t)) is not None}
+                    for item in (pb.pasteboardItems() or [])
+                ]
+            # else: our previous text is still there, and the user's own contents are already saved
+            pb.clearContents()
+            pb.setString_forType_(text, "public.utf8-plain-text")
+            self._ours = pb.changeCount()
+            time.sleep(0.03)
+            try:
+                press_paste()
+            finally:
+                self._timer = threading.Timer(self.RESTORE_AFTER_S, self._restore)
+                self._timer.start()
+
+    def _restore(self) -> None:
+        with self._lock:
+            if self._timer is not threading.current_thread():
+                return  # a newer paste took over
+            self._timer = None
+            saved, self._saved = self._saved, []
+            pb = self._board()
+            if pb.changeCount() != self._ours:
+                return  # the user copied something: that is the clipboard now
+            pb.clearContents()
+            if saved:
+                from AppKit import NSPasteboardItem
+
+                items = []
+                for types in saved:
+                    item = NSPasteboardItem.alloc().init()
+                    for t, data in types.items():
+                        item.setData_forType_(data, t)
+                    items.append(item)
+                pb.writeObjects_(items)
+
+
+_CLIPBOARD = ClipboardPaste()
 
 
 class MacOSExecutor:
@@ -535,31 +605,19 @@ class MacOSExecutor:
 
         # For non-ASCII (Chinese/emoji) or multi-line text, clipboard paste + restore is universally reliable
         if (not text.isascii()) or ("\n" in text) or len(text) > 48:
-            old_clip: bytes | None = None
-            try:
-                old_clip = subprocess.check_output(["pbpaste"], timeout=1.5)
-            except Exception:
-                old_clip = None
-            try:
-                subprocess.run(["pbcopy"], input=text.encode("utf-8"), check=True, timeout=2.0)
-                time.sleep(0.03)
-                self._press_keys_sync(["cmd", "v"])
-                time.sleep(0.08)
-            finally:
-                if old_clip is not None:
-                    try:
-                        subprocess.run(["pbcopy"], input=old_clip, check=False, timeout=1.5)
-                    except Exception:
-                        pass
+            _CLIPBOARD.paste(text, lambda: self._press_keys_sync(["cmd", "v"]))
             return
 
         # Fast direct Unicode injection for short ASCII strings
         for ch in text:
+            # A new event inherits whatever modifiers macOS thinks are held; with Cmd that turns "s" into Save.
             down = Quartz.CGEventCreateKeyboardEvent(None, 0, True)
+            Quartz.CGEventSetFlags(down, 0)
             Quartz.CGEventSetIntegerValueField(down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
             Quartz.CGEventKeyboardSetUnicodeString(down, len(ch), ch)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
             up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
+            Quartz.CGEventSetFlags(up, 0)
             Quartz.CGEventSetIntegerValueField(up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
             Quartz.CGEventKeyboardSetUnicodeString(up, len(ch), ch)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
@@ -574,6 +632,8 @@ class MacOSExecutor:
             "alt": Quartz.kCGEventFlagMaskAlternate,
             "shift": Quartz.kCGEventFlagMaskShift,
         }
+        # Only these bits are ours to change: arrows and F-keys carry fn/numpad bits that macOS sets itself.
+        all_modifiers = flag_map["cmd"] | flag_map["ctrl"] | flag_map["alt"] | flag_map["shift"]
         flags = 0
         main_keys: list[str] = []
         for k in keys:
@@ -592,14 +652,13 @@ class MacOSExecutor:
 
         down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
         Quartz.CGEventSetIntegerValueField(down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
-        if flags:
-            Quartz.CGEventSetFlags(down, flags)
+        Quartz.CGEventSetFlags(down, (Quartz.CGEventGetFlags(down) & ~all_modifiers) | flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
         time.sleep(0.02)
         up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
         Quartz.CGEventSetIntegerValueField(up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
-        if flags:
-            Quartz.CGEventSetFlags(up, flags)
+        # The key up must not carry the modifier: macOS then believes it is still held, for every later event.
+        Quartz.CGEventSetFlags(up, Quartz.CGEventGetFlags(up) & ~all_modifiers)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
 
 
