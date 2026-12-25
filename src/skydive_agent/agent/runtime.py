@@ -2283,6 +2283,8 @@ class SkyDiveRuntime:
             self._duty_task.cancel()
             await asyncio.gather(self._duty_task, return_exceptions=True)
         await self.tools.runner.stop_all()
+        if self.tools.feed is not None:
+            await self.tools.feed.stop()
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
             await asyncio.gather(self._prefill_task, return_exceptions=True)

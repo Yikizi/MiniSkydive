@@ -27,6 +27,7 @@ from .bash_tool import (
     normalize_bash_command,
     parse_bash_directive,
 )
+from .screen_feed import ScreenFeed
 
 MAX_OUTPUT_BYTES = 64_000
 KILL_GRACE_S = 0.4
@@ -384,6 +385,7 @@ class ScriptTools:
         self.screen: tuple[int, int] = (0, 0)
         self.notices: list[str] = []
         self.runner = ScriptRunner()
+        self.feed: ScreenFeed | None = None  # a live picture for scripts that use `hands`, if the Mac app is there
         self.skills = SkillStore(self.cwd / "skills")
         self._last_ok = ""
         self._ok: dict[str, str] = {}  # by the name the planner gave the script
@@ -451,10 +453,12 @@ class ScriptTools:
             return BashExecResult(command, -1, "", reason, 0.0, blocked=True, block_reason=reason)
         if call.name and (old := self.runner.find(call.name)) is not None and old.running:
             return self._say(call, f"{call.name} is already running; stop it first or use another name.", ok=False)
+        uses_hands = "from hands import" in checked or "import hands" in checked
+        if uses_hands and self.feed and (name := await self.feed.start(*self.screen)):
+            env["HANDS_FEED"] = name
         script = await self.runner.start(
             command, cwd=self.cwd, name=call.name, keep=call.keep, background=call.background,
-            limit_s=call.limit_s, env=env, skill=skill_name,
-            hands=call.hands or "from hands import" in checked or "import hands" in checked,
+            limit_s=call.limit_s, env=env, skill=skill_name, hands=call.hands or uses_hands,
         )
         if not call.background:
             return script

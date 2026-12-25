@@ -36,6 +36,7 @@ from ..actions.executor import (
     make_platform_executor,
     normalize_device_target,
 )
+from ..actions.screen_feed import ScreenFeed
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
 from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
 from ..context.history_store import HistoryStore
@@ -638,6 +639,9 @@ class SkydiveAppSession:
             fresh_frame_provider=self._capture_fresh_frame,
         )
         self.runtime.on_event(self._on_runtime_event)
+        tools = self.runtime.tools
+        tools.feed = ScreenFeed(self.emit, busy=lambda: any(s.hands for s in tools.runner.running()))
+        self._feed_task: asyncio.Task[str] | None = None
 
     def _now(self) -> float:
         return round(time.monotonic() - self._t0, 6)
@@ -1206,6 +1210,9 @@ class SkydiveAppSession:
             if seq >= self.latest_app_seq:
                 self.latest_app_seq = seq
                 self.latest_app_frame = frame
+                if self._feed_task is None and self.runtime.tools.feed is not None and self._resolved_target() == "macos":
+                    # Once at the start: the log then says whether scripts get a live picture on this Mac.
+                    self._feed_task = asyncio.create_task(self.runtime.tools.feed.start(frame.width, frame.height))
                 self._last_app_frame_at = time.monotonic()
             self._frame_ready.set()
             return

@@ -28,6 +28,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     public weak var delegate: SkydiveSessionDelegate?
 
     public let screenCapture = ScreenCaptureEngine()
+    public let screenFeed = ScreenFeed()
     public let micCapture = MicCaptureEngine()
     public let executor = QuartzActionExecutor()
 
@@ -90,6 +91,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         webSocket = nil
         micCapture.stop()
         Task { await screenCapture.stop() }
+        screenFeed.stop()
         notifyMain { $0.sessionDidChangeConnection(.offline, detail: nil) }
     }
 
@@ -356,6 +358,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         receiveTask?.cancel()
         micCapture.stop()
         Task { await screenCapture.stop() }
+        screenFeed.stop()
 
         reconnectAttempt += 1
         let delay = min(6.0, pow(1.5, Double(min(reconnectAttempt, 5))) * 0.5)
@@ -575,6 +578,12 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 notes: (d["notes"] as? [String]) ?? []
             )
             notifyMain { $0.sessionDidUpdateTask(record) }
+
+        case "feed.start":
+            if let name = d["name"] as? String { screenFeed.start(name: name) }
+
+        case "feed.stop":
+            screenFeed.stop()
 
         case "media.frame.request":
             let requestId = (d["request_id"] as? String) ?? ""

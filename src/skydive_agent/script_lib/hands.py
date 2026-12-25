@@ -11,7 +11,9 @@ Clicks and keys stop the script when another app comes to the front; call follow
 from __future__ import annotations
 
 import math
+import mmap
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -83,10 +85,107 @@ def _choose(rect):
     return _grab_tool(rect)
 
 
+class _Feed:
+    """The live picture the app keeps in shared memory; ScreenFeed.swift describes the layout."""
+
+    def __init__(self, name):
+        import _posixshmem
+
+        fd = _posixshmem.shm_open(name, os.O_RDONLY, mode=0)
+        try:
+            self.mem = mmap.mmap(fd, os.fstat(fd).st_size, prot=mmap.PROT_READ)
+        finally:
+            os.close(fd)
+        magic, _, w, h, self.slots = struct.unpack_from("<IIIII", self.mem, 0)
+        if magic != 0x4B534D46 or (w, h) != (W, H):
+            raise OSError("another picture size")
+        self.pictures = np.frombuffer(self.mem, np.uint8, offset=4096, count=self.slots * h * w * 4).reshape(self.slots, h, w, 4)
+
+    def alive(self) -> bool:
+        state, beat = struct.unpack_from("<I", self.mem, 4)[0], struct.unpack_from("<d", self.mem, 32)[0]
+        return state == 1 and time.time() - beat < 3
+
+    def ready(self) -> bool:
+        """Wait for the first picture. An app that does not know the feed never gives a sign of life."""
+        t0 = time.perf_counter()
+        while (waited := time.perf_counter() - t0) < 2.0:
+            if self.alive():
+                return True
+            state, beat = struct.unpack_from("<I", self.mem, 4)[0], struct.unpack_from("<d", self.mem, 32)[0]
+            if state == 2 or (not beat and waited > 0.5):
+                break
+            time.sleep(0.005)
+        return False
+
+    def newest(self) -> int:
+        return struct.unpack_from("<Q", self.mem, 24)[0]
+
+    def read(self, n, x, y, w, h):
+        """(time, picture) of picture n, or None if it has been written over."""
+        i = (n - 1) % self.slots
+        number, t = struct.unpack_from("<Qd", self.mem, 64 + 16 * i)
+        a = self.pictures[i, y : y + h, x : x + w, 2::-1].copy()
+        return (t, a) if number == n == struct.unpack_from("<Q", self.mem, 64 + 16 * i)[0] else None
+
+
+_live = None  # None = not tried yet, False = there is none
+
+
+def _feed():
+    global _live
+    if _live is None:
+        _live = False
+        if name := os.environ.get("HANDS_FEED"):
+            try:
+                feed = _Feed(name)
+                _live = feed if feed.ready() else False
+            except (OSError, ValueError, ImportError):
+                pass
+    elif _live and not _live.alive():
+        _live = False
+    return _live
+
+
+def _region(x, y, w, h):
+    x, y = min(max(0, int(x)), W - 1), min(max(0, int(y)), H - 1)
+    return x, y, int(min(w or W, W - x)), int(min(h or H, H - y))
+
+
+def frames(x=0, y=0, w=None, h=None, seconds=10.0):
+    """Every new picture of a region, in order: (time.time() when it was on the screen, pixels as from screen()).
+
+    Up to 60 a second. While nothing changes, the last one comes again every 0.25 s, so that a loop can look at the clock.
+    """
+    box = _region(x, y, w, h)
+    end = time.time() + seconds
+    n = 0
+    last, given = None, 0.0
+    while time.time() < end:
+        if not (feed := _feed()):
+            t0 = time.time()
+            a = screen(*box)
+            yield (t0 + time.time()) / 2, a
+            continue
+        newest = feed.newest()
+        if newest > n:
+            n = newest if last is None else max(n + 1, newest - feed.slots + 3)
+            if got := feed.read(n, *box):
+                t, a = got
+                yield (time.time() if last is None else t), a
+                last, given = a, time.time()
+            continue
+        if last is not None and time.time() - given > 0.25:
+            given = time.time()
+            yield given, last
+        time.sleep(0.001)
+
+
 def screen(x=0, y=0, w=None, h=None) -> np.ndarray:
     """Pixels of a region as an array [row, column, rgb]. A small region is much faster than the whole screen."""
-    x, y = max(0, int(x)), max(0, int(y))
-    w, h = int(min(w or W, W - x)), int(min(h or H, H - y))
+    x, y, w, h = _region(x, y, w, h)
+    while feed := _feed():
+        if got := feed.read(feed.newest(), x, y, w, h):
+            return got[1]
     o = _bounds.origin
     img = (_grab or _choose)(Q.CGRectMake(o.x + x * _sx, o.y + y * _sy, w * _sx, h * _sy))
     if img is None:
@@ -295,6 +394,6 @@ def clip(text=None, html=None):
 
 
 __all__ = [
-    "W", "H", "screen", "pixel", "hexat", "rgb", "near", "mask", "find", "wait_until", "wait_color", "wait_change", "front",
+    "W", "H", "screen", "frames", "pixel", "hexat", "rgb", "near", "mask", "find", "wait_until", "wait_color", "wait_change", "front",
     "follow", "move", "down", "up", "click", "drag", "scroll", "key", "write", "clip", "time", "np",
 ]
