@@ -358,9 +358,21 @@ def _key(code, is_down, flags) -> None:
     _post(e)
 
 
+_copied = None  # the clipboard's change count from before the last Cmd+C
+
+
+def _pasteboard():
+    from AppKit import NSPasteboard
+
+    return NSPasteboard.generalPasteboard()
+
+
 def key(combo, hold=0.005) -> None:
     """key("cmd+a"), key("left"), key("w", hold=0.8)"""
+    global _copied
     _check()
+    if combo.lower() in ("cmd+c", "cmd+x", "command+c", "command+x"):
+        _copied = _pasteboard().changeCount()
     *mods, name = combo.lower().split("+") if combo != "+" else ["shift", "="]
     flags = 0
     for m in mods:
@@ -386,11 +398,13 @@ def write(text, pause=0.004) -> None:
 
 
 def clip(text=None, html=None):
-    """Read the clipboard as (text, html), or set it."""
-    from AppKit import NSPasteboard
-
-    p = NSPasteboard.generalPasteboard()
+    """Read the clipboard as (text, html), or set it. After key("cmd+c") it waits by itself until the copy is there."""
+    global _copied
+    p = _pasteboard()
     if text is None and html is None:
+        before, _copied, end = _copied, None, time.monotonic() + 0.8
+        while before is not None and p.changeCount() == before and time.monotonic() < end:
+            time.sleep(0.005)  # nothing was selected: it gives up and returns what is there
         return p.stringForType_("public.utf8-plain-text"), p.stringForType_("public.html")
     p.clearContents()
     if text is not None:

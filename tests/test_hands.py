@@ -1,6 +1,7 @@
 """The script library: colors as in CSS, coordinates as in the screenshots, and no key left held."""
 from __future__ import annotations
 
+import threading
 import sys
 import time
 from pathlib import Path
@@ -123,3 +124,31 @@ def test_stops_when_another_app_comes_to_the_front(posted, monkeypatch):
     with pytest.raises(SystemExit):
         hands.click(1, 1)
     assert not posted
+
+
+def test_clip_waits_for_the_copy(monkeypatch):
+    class Board:
+        count, text = 7, "old"
+
+        def changeCount(self):
+            return self.count
+
+        def stringForType_(self, kind):
+            return self.text
+
+    board = Board()
+    monkeypatch.setattr(hands, "_pasteboard", lambda: board)
+    monkeypatch.setattr(hands, "_check", lambda: None)
+    monkeypatch.setattr(hands, "_key", lambda *a: None)
+
+    def arrive():
+        time.sleep(0.05)
+        board.text = "new"
+        board.count += 1
+
+    hands.key("cmd+c")
+    threading.Thread(target=arrive).start()
+    t0 = time.monotonic()
+    assert hands.clip()[0] == "new" and time.monotonic() - t0 < 0.3
+    t0 = time.monotonic()
+    assert hands.clip()[0] == "new" and time.monotonic() - t0 < 0.02  # no copy under way: at once
