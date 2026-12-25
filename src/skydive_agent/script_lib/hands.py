@@ -13,7 +13,6 @@ from __future__ import annotations
 import math
 import mmap
 import os
-import struct
 import subprocess
 import sys
 import tempfile
@@ -96,14 +95,15 @@ class _Feed:
             self.mem = mmap.mmap(fd, os.fstat(fd).st_size, prot=mmap.PROT_READ)
         finally:
             os.close(fd)
-        magic, _, w, h, self.slots = struct.unpack_from("<IIIII", self.mem, 0)
+        # Views, not struct: struct reads byte by byte and could catch a number that is only half changed.
+        self.u32, self.u64, self.f64 = (np.frombuffer(self.mem, t, count=n) for t, n in ((np.uint32, 1024), (np.uint64, 512), (np.float64, 512)))
+        magic, _, w, h, self.slots = (int(v) for v in self.u32[:5])
         if magic != 0x4B534D46 or (w, h) != (W, H):
             raise OSError("another picture size")
         self.pictures = np.frombuffer(self.mem, np.uint8, offset=4096, count=self.slots * h * w * 4).reshape(self.slots, h, w, 4)
 
     def alive(self) -> bool:
-        state, beat = struct.unpack_from("<I", self.mem, 4)[0], struct.unpack_from("<d", self.mem, 32)[0]
-        return state == 1 and time.time() - beat < 3
+        return self.u32[1] == 1 and time.time() - self.f64[4] < 3
 
     def ready(self) -> bool:
         """Wait for the first picture. An app that does not know the feed never gives a sign of life."""
@@ -111,21 +111,20 @@ class _Feed:
         while (waited := time.perf_counter() - t0) < 2.0:
             if self.alive():
                 return True
-            state, beat = struct.unpack_from("<I", self.mem, 4)[0], struct.unpack_from("<d", self.mem, 32)[0]
-            if state == 2 or (not beat and waited > 0.5):
+            if self.u32[1] == 2 or (not self.f64[4] and waited > 0.5):
                 break
             time.sleep(0.005)
         return False
 
     def newest(self) -> int:
-        return struct.unpack_from("<Q", self.mem, 24)[0]
+        return int(self.u64[3])
 
     def read(self, n, x, y, w, h):
         """(time, picture) of picture n, or None if it has been written over."""
         i = (n - 1) % self.slots
-        number, t = struct.unpack_from("<Qd", self.mem, 64 + 16 * i)
+        number, t = int(self.u64[8 + 2 * i]), float(self.f64[9 + 2 * i])
         a = self.pictures[i, y : y + h, x : x + w, 2::-1].copy()
-        return (t, a) if number == n == struct.unpack_from("<Q", self.mem, 64 + 16 * i)[0] else None
+        return (t, a) if number == n == int(self.u64[8 + 2 * i]) else None
 
 
 _live = None  # None = not tried yet, False = there is none

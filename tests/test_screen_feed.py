@@ -1,7 +1,6 @@
 """Scripts see a live picture through shared memory. A thread plays the Mac app here."""
 import asyncio
 import os
-import struct
 import sys
 import textwrap
 import threading
@@ -41,22 +40,22 @@ class App:
         fd = _posixshmem.shm_open(name, os.O_RDWR, mode=0)
         mem = mmap.mmap(fd, os.fstat(fd).st_size)
         os.close(fd)
+        u32, u64, f64 = (np.frombuffer(mem, t, count=512) for t in (np.uint32, np.uint64, np.float64))  # whole writes, as in Swift
         if self.fail:
-            struct.pack_into("<I", mem, 4, 2)
+            u32[1] = 2
             return
         pics = np.frombuffer(mem, np.uint8, offset=HEADER, count=SLOTS * H * W * 4).reshape(SLOTS, H, W, 4)
         n, t0 = 0, time.time()
         while not self.stop.is_set():
-            struct.pack_into("<d", mem, 32, time.time())
+            f64[4] = time.time()
             if n < self.still_after:
                 n += 1
                 i = (n - 1) % SLOTS
-                struct.pack_into("<Q", mem, 64 + 16 * i, 0)
+                u64[8 + 2 * i] = 0
                 pics[i] = (n % 250, 7, 9, 255)
-                struct.pack_into("<d", mem, 72 + 16 * i, time.time())
-                struct.pack_into("<Q", mem, 64 + 16 * i, n)
-                struct.pack_into("<Q", mem, 24, n)
-                struct.pack_into("<I", mem, 4, 1)
+                f64[9 + 2 * i] = time.time()
+                u64[8 + 2 * i] = u64[3] = n
+                u32[1] = 1
             time.sleep(max(0, t0 + n / self.fps - time.time()) if n < self.still_after else 0.1)
 
 
