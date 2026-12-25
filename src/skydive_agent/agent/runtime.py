@@ -41,6 +41,7 @@ from ..context.memory import SharedKVCacheMemory32K
 from ..llm.agent_cli import AgentAwareLLM
 from ..llm.client import DualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+from .cues import Cues
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
 from .upkeep import Upkeep
@@ -213,6 +214,7 @@ class SkyDiveRuntime:
         self._duty_lock = asyncio.Lock()
         self._duty_task: asyncio.Task[None] | None = None
         self.upkeep = Upkeep(self)
+        self.cues = Cues(self)
         self.last_action_finished_at: float = 0.0
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
@@ -1011,7 +1013,7 @@ class SkyDiveRuntime:
 
     # ------------------------------------------------------------ core loop
     def _tools_note(self) -> str:
-        return (self.tools.note() + self.upkeep.note() if self.cfg.agent.allow_slow_bash else "") + self._duty_note()
+        return (self.tools.note() + self.upkeep.note() + self.cues.note() if self.cfg.agent.allow_slow_bash else "") + self._duty_note()
 
     def _duty_note(self) -> str:
         duties = self._open_goal.duties.values() if self._open_goal is not None else ()
@@ -1152,6 +1154,10 @@ class SkyDiveRuntime:
                 text = self._set_duty(call, goal) if goal is not None else "No open goal to set a duty for."
             elif call.kind == "remind":
                 text = self.upkeep.set(call, tracked or self._open_goal)
+            elif call.kind == "set_codeword":
+                text = self.cues.set(call.name, call.look, call.body)
+            elif call.kind == "drop_codeword":
+                text = self.cues.drop(call.name)
             elif call.kind == "drop_reminder":
                 text = self.upkeep.drop(call.name)
             elif call.kind == "drop_duty":

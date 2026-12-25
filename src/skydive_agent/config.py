@@ -130,6 +130,7 @@ class VADConfig:
     hangover_ms: int = 450
     streaming_partial: bool = True
     partial_min_ms: int = 300
+    partial_in_pause: bool = False  # also while the user may just be pausing; codewords need it
     partial_interval_ms: int = 250
 
 

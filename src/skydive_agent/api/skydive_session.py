@@ -577,6 +577,7 @@ class SkydiveAppSession:
         self._early_dispatch_tasks: set[asyncio.Task[Any]] = set()
         self._partial_asr_task: asyncio.Task[Any] | None = None
         self._last_partial_text: str = ""
+        self._cues_heard: dict[str, int] = {}  # codewords this utterance has already set off
         self._early_acted_count: int = 0
         self._early_attempt_count: int = 0
         self._last_early_partial_len: int = 0
@@ -1106,12 +1107,15 @@ class SkydiveAppSession:
                 if gen != self._utterance_gen or not self.runtime.vad.in_speech:
                     return
                 partial = asr_ev.text.strip()
+                cued = self.runtime.cues.hear(partial, self._cues_heard)
                 if not partial or _is_voice_filler(partial) or partial == self._last_partial_text:
                     return
                 self._last_partial_text = partial
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
 
+                if cued:
+                    return  # it is done already; the rest waits for the whole sentence
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
                 cfg_a = self.runtime.cfg.agent
                 has_instant = match_instant_partial_prep(partial, target=self._resolved_target()) is not None
@@ -1160,6 +1164,7 @@ class SkydiveAppSession:
 
     def _spawn_asr_job(self, pcm16k: bytes) -> None:
         self._asr_in_flight += 1
+        heard = self._cues_heard
         cancel_gen = self._speech_cancel_gen
 
         async def _run() -> None:
@@ -1169,6 +1174,10 @@ class SkydiveAppSession:
                     return
                 transcript = asr_ev.text.strip()
                 print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
+                cued = self.runtime.cues.hear(transcript, heard)
+                if cued and self.runtime.cues.only_codewords(transcript):
+                    await self.emit("live.transcript", role="user", text=transcript, final=True)
+                    transcript = ""
                 if transcript and not _is_voice_filler(transcript, answering=time.monotonic() - self.asked_at < 25):
                     self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
@@ -1251,6 +1260,7 @@ class SkydiveAppSession:
                     if ev.kind == "speech_start":
                         self._utterance_gen += 1
                         self._last_partial_text = ""
+                        self._cues_heard = {}
                         self._early_acted_count = 0
                         self._early_attempt_count = 0
                         self._last_early_partial_len = 0

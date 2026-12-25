@@ -114,6 +114,9 @@ class EnergyVAD:
                 events.append(VADEvent("speech_end", full, total_ms))
             else:
                 events.append(VADEvent("speech_chunk", chunk, dur_ms))
+                if self.cfg.partial_in_pause and total_ms - self._last_partial_ms >= self.cfg.partial_interval_ms:
+                    self._last_partial_ms = total_ms
+                    events.append(VADEvent("speech_partial", bytes(self._utterance), total_ms))
         return events
 
     def flush(self) -> list[VADEvent]:
@@ -294,6 +297,9 @@ class SileroVAD:
                     events.append(VADEvent("speech_end", full, total_ms, prob))
                 else:
                     events.append(VADEvent("speech_chunk", win, self._window_ms, prob))
+                    if self.cfg.partial_in_pause and total_ms - self._last_partial_ms >= self.cfg.partial_interval_ms:
+                        self._last_partial_ms = total_ms
+                        events.append(VADEvent("speech_partial", bytes(self._utterance), total_ms, prob))
         return events
 
     def flush(self) -> list[VADEvent]:

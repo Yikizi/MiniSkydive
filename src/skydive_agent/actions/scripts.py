@@ -356,10 +356,11 @@ _DUTY = re.compile(
     r"^set_duty\s+([\w-]+)\s+every=(\d+(?:\.\d+)?)s?((?:\s+(?:at=\d+,\d+,\d+,\d+|look=\"[^\"]+\"))*)\s*:?\s*(.+)$", re.I | re.S
 )
 _REMIND = re.compile(r"^remind\s+([\w-]+)((?:\s+(?:in|every)=\d+(?:\.\d+)?[smh]?)+)\s*:\s*(.+)$", re.I | re.S)
+_CUE = re.compile(r"^set_codeword\s+([\w-]+)\s+heard=\"([^\"]+)\"\s*:\s*(.+)$", re.I | re.S)
 _REFLEX = re.compile(
     r"^set_reflex\s+([\w-]+)\s+when=(\d+)\s*,\s*(\d+)\s+(is|not)=(#[0-9a-f]{6})\b((?:\s+(?:tol=\d+|once))*)\s*:\s*(.+)$", re.I | re.S
 )
-_ONE = re.compile(r"^(show_skill|stop_script|check_script|wait_script|drop_duty|drop_reflex|drop_reminder)\s+([\w-]+)\s*$", re.I)
+_ONE = re.compile(r"^(show_skill|stop_script|check_script|wait_script|drop_duty|drop_reflex|drop_reminder|drop_codeword)\s+([\w-]+)\s*$", re.I)
 
 
 def _options(text: str) -> dict[str, Any]:
@@ -407,6 +408,8 @@ def parse_tool_call(plan: str) -> ToolCall | None:
                 re.findall(r"(in|every)=(\d+(?:\.\d+)?)([smh]?)", m.group(2), re.I)}
         every = max(15.0, when["every"]) if "every" in when else 0.0
         return ToolCall("remind", body=m.group(3).strip(), name=m.group(1).lower(), every_s=every, in_s=max(3.0, when.get("in", every)))
+    if m := _CUE.match(text):
+        return ToolCall("set_codeword", body=m.group(3).strip(), name=m.group(1).lower(), look=m.group(2).strip())
     if re.match(r"set_reflex\b", text, re.I):
         return ToolCall("set_reflex", body=text)
     if m := _ONE.match(text):
@@ -414,6 +417,8 @@ def parse_tool_call(plan: str) -> ToolCall | None:
             return ToolCall("stop", name=m.group(2).lower())
         if m.group(1).lower() == "drop_duty":
             return ToolCall("drop_duty", name=m.group(2).lower())
+        if m.group(1).lower() == "drop_codeword":
+            return ToolCall("drop_codeword", name=m.group(2).lower())
         if m.group(1).lower() == "drop_reminder":
             return ToolCall("drop_reminder", name=m.group(2).lower())
         return ToolCall(m.group(1).lower().split("_")[0], name=m.group(2).lower())
@@ -425,7 +430,7 @@ def split_plan(plan: str) -> tuple[list[ToolCall], str]:
     lines = (plan or "").strip().splitlines()
     calls: list[ToolCall] = []
     while lines:
-        call = parse_tool_call(lines[0]) if re.match(r"\s*(save_skill|stop_script|set_duty|drop_duty|set_reflex|drop_reflex|remind|drop_reminder)\b", lines[0], re.I) else None
+        call = parse_tool_call(lines[0]) if re.match(r"\s*(save_skill|stop_script|set_duty|drop_duty|set_reflex|drop_reflex|remind|drop_reminder|set_codeword|drop_codeword)\b", lines[0], re.I) else None
         if call is None:
             break
         calls.append(call)
