@@ -195,7 +195,7 @@ struct FloatingCompanionView: View {
                             .fill(vm.liveEnabled ? info.color.opacity(0.18) : Color.primary.opacity(0.08))
                             .frame(width: 30, height: 30)
                         if vm.liveEnabled {
-                            BarWaveform(speaking: vm.isSpeaking, level: Double(vm.micLevel), color: info.color)
+                            BarWaveform(speaking: vm.isSpeaking, mic: vm.mic, color: info.color)
                         } else {
                             Image(systemName: "mic.slash.fill")
                                 .font(.system(size: 12, weight: .semibold))
@@ -796,11 +796,13 @@ struct FloatingCompanionView: View {
 /// Compact 4-bar animated sine-wave + mic-boosted waveform inside the MiniSkydive Floating Bar.
 private struct BarWaveform: View {
     let speaking: Bool
-    let level: Double
+    @ObservedObject var mic: MicMeter
     let color: Color
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 0.08)) { ctx in
+        let level = mic.level
+        // It stands still while there is nothing to hear: an animation that never ends keeps the whole screen compositor busy.
+        TimelineView(.animation(minimumInterval: 0.08, paused: !speaking && level == 0)) { ctx in
             let t = ctx.date.timeIntervalSinceReferenceDate
             HStack(spacing: 2.2) {
                 ForEach(0..<4, id: \.self) { i in

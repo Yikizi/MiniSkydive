@@ -30,9 +30,9 @@ public final class FrameDiffEstimator {
     }
 
     /// Estimate changed bounding box `[x, y, w, h]` AND true changed tile fraction `0.0...1.0`.
-    public func changedMetrics(for cgImage: CGImage, frameWidth: Int, frameHeight: Int) -> (rect: [Int], ratio: Double) {
+    public func changedMetrics(bgra base: UnsafeRawPointer, bytesPerRow: Int, frameWidth: Int, frameHeight: Int) -> (rect: [Int], ratio: Double) {
         guard frameWidth > 0, frameHeight > 0 else { return ([0, 0, 0, 0], 0.0) }
-        let sample = Self.downsampleGrayscale(cgImage, width: gridW, height: gridH)
+        let sample = Self.lumaGrid(base, bytesPerRow: bytesPerRow, width: frameWidth, height: frameHeight, gridW: gridW, gridH: gridH)
         defer { previousLuma = sample }
         guard let prev = previousLuma, prev.count == sample.count else {
             return ([0, 0, frameWidth, frameHeight], 1.0)
@@ -126,24 +126,31 @@ public final class FrameDiffEstimator {
         return ([rx, ry, rw, rh], ratio)
     }
 
-    private static func downsampleGrayscale(_ image: CGImage, width: Int, height: Int) -> [UInt8] {
-        var bytes = [UInt8](repeating: 0, count: width * height)
-        let colorSpace = CGColorSpaceCreateDeviceGray()
-        bytes.withUnsafeMutableBytes { buf in
-            if let ctx = CGContext(
-                data: buf.baseAddress,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.none.rawValue
-            ) {
-                ctx.interpolationQuality = .low
-                ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    /// Mean brightness of every tile, read straight from the BGRA picture. Every fourth pixel of every fourth line is
+    /// enough, and nothing is copied off the GPU, scaled or colour-converted for a picture that is then thrown away.
+    static func lumaGrid(_ base: UnsafeRawPointer, bytesPerRow: Int, width: Int, height: Int, gridW: Int, gridH: Int) -> [UInt8] {
+        let px = base.assumingMemoryBound(to: UInt8.self)
+        var sums = [UInt32](repeating: 0, count: gridW * gridH)
+        var counts = [UInt32](repeating: 0, count: gridW * gridH)
+        let columns = stride(from: 1, to: width, by: 4).map { (offset: $0 * 4, cell: $0 * gridW / width) }
+        sums.withUnsafeMutableBufferPointer { sums in
+            counts.withUnsafeMutableBufferPointer { counts in
+                columns.withUnsafeBufferPointer { columns in
+                    var y = 1
+                    while y < height {
+                        let line = px + y * bytesPerRow
+                        let row = (y * gridH / height) * gridW
+                        for c in columns {
+                            let p = line + c.offset
+                            sums[row + c.cell] &+= (UInt32(p[0]) &* 29 &+ UInt32(p[1]) &* 150 &+ UInt32(p[2]) &* 77) >> 8
+                            counts[row + c.cell] &+= 1
+                        }
+                        y += 4
+                    }
+                }
             }
         }
-        return bytes
+        return zip(sums, counts).map { UInt8($0 / max(1, $1)) }
     }
 }
 
@@ -158,7 +165,6 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
     public private(set) var permissionDenied: Bool = false
 
     private let sampleQueue = DispatchQueue(label: "ai.miniskydive.capture", qos: .userInitiated)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let diffEstimator = FrameDiffEstimator()
 
     private var stream: SCStream?
@@ -253,6 +259,7 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             cfg.width = outW
             cfg.height = outH
             cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            cfg.colorSpaceName = CGColorSpace.sRGB
             cfg.minimumFrameInterval = CMTime(value: 1, timescale: 8)
             cfg.queueDepth = 3
             cfg.showsCursor = true
@@ -379,16 +386,13 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         if (now - lastEmitTime) < minIntervalSeconds { return }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let rect = ciImage.extent
-        guard rect.width > 0, rect.height > 0,
-              let cgImage = ciContext.createCGImage(ciImage, from: rect) else {
-            return
-        }
-
-        let w = cgImage.width
-        let h = cgImage.height
-        let metrics = diffEstimator.changedMetrics(for: cgImage, frameWidth: w, frameHeight: h)
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard w > 0, h > 0, let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let metrics = diffEstimator.changedMetrics(bgra: base, bytesPerRow: bytesPerRow, frameWidth: w, frameHeight: h)
 
         // Always emit the first frame; afterwards emit on genuine visual change (>=0.4% tiles) or 2.0s heartbeat
         let isFirst = !hasEmittedFirstFrame
@@ -397,7 +401,8 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             return
         }
 
-        guard let jpegData = Self.encodeJPEG(cgImage, quality: jpegQuality) else { return }
+        guard let cgImage = Self.wrap(base, bytesPerRow: bytesPerRow, width: w, height: h),
+              let jpegData = Self.encodeJPEG(cgImage, quality: jpegQuality) else { return }
         lastEmitTime = now
         hasEmittedFirstFrame = true
         let seq = nextSequence()
@@ -416,6 +421,17 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
         onError?("Screen capture stopped: \(error.localizedDescription)")
+    }
+
+    /// The picture as it lies in memory, without a copy. Only valid while the pixel buffer is locked.
+    private static func wrap(_ base: UnsafeRawPointer, bytesPerRow: Int, width: Int, height: Int) -> CGImage? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(dataInfo: nil, data: base, size: bytesPerRow * height, releaseData: { _, _, _ in }) else { return nil }
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue).union(.byteOrder32Little)
+        return CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow, space: space,
+            bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
     }
 
     private static func encodeJPEG(_ image: CGImage, quality: CGFloat) -> Data? {

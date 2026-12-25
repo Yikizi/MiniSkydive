@@ -9,6 +9,17 @@ import SwiftUI
 
 /// Central `@MainActor` state store driving the Floating Bar, Menu Bar, Settings, History,
 /// OverlayController, BrainLauncher, and SkydiveSessionClient.
+/// The microphone level in twelve steps; silence and tiny changes publish nothing.
+@MainActor
+final class MicMeter: ObservableObject {
+    @Published private(set) var level: Double = 0
+
+    func show(_ value: Float) {
+        let step = (Double(max(0, min(1, value))) * 12).rounded() / 12
+        if step != level { level = step }
+    }
+}
+
 @MainActor
 final class MiniSkydiveViewModel: ObservableObject {
     private let defaults = UserDefaults.standard
@@ -28,7 +39,7 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var phaseDetail: String? = nil
     @Published var liveEnabled: Bool = true
     @Published var isSpeaking: Bool = false
-    @Published var micLevel: Float = 0
+    let mic = MicMeter()  // on its own, so that a sound redraws four small bars and not the whole panel
     @Published var draftText: String = ""
     @Published var bubble: LiveBubble? = nil
     @Published var tasks: [TaskRecord] = []
@@ -459,7 +470,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         session.setLive(enabled)
         if !enabled {
             isSpeaking = false
-            micLevel = 0
+            mic.show(0)
         }
     }
 
@@ -675,7 +686,7 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
             self.liveEnabled = on
             if !on {
                 self.isSpeaking = false
-                self.micLevel = 0
+                self.mic.show(0)
             }
         }
     }
@@ -750,7 +761,7 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
 
     nonisolated func sessionDidUpdateMicLevel(_ level: Float) {
         Task { @MainActor in
-            self.micLevel = level
+            self.mic.show(level)
         }
     }
 
