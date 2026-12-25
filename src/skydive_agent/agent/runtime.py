@@ -1051,7 +1051,13 @@ class SkyDiveRuntime:
         calls, rest = split_plan(decision.next_action_plan)
         for call in calls:
             if call.kind == "set_duty":
-                text = self._set_duty(call, tracked) if tracked is not None else "No open goal to set a duty for."
+                if tracked is None and self._open_goal is None:
+                    # Screen watching took up something that was under way, such as after a restart. Without a goal the
+                    # duty had nowhere to live, and a pet went unfed. It waits like a paused goal: the user can keep it.
+                    self._open_goal = OpenGoal((rest or "Go on with what was under way")[:300])
+                    self._open_goal.status, self._open_goal.touched = "paused", time.monotonic()
+                goal = tracked or self._open_goal
+                text = self._set_duty(call, goal) if goal is not None else "No open goal to set a duty for."
             elif call.kind == "drop_duty":
                 had = tracked.duties.pop(call.name, None) if tracked is not None else None
                 text = f"Duty {call.name} dropped." if had else f"There is no duty {call.name}."

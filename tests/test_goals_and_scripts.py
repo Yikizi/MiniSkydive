@@ -17,7 +17,7 @@ from skydive_agent.audio.asr import MockASR
 from skydive_agent.config import AppConfig, VADConfig
 from skydive_agent.context.history_store import HistoryStore
 from skydive_agent.llm.client import LLMCallResult
-from skydive_agent.types import ActionResult, ScreenFrame
+from skydive_agent.types import ActionResult, ReflectionDecision, ScreenFrame
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 
@@ -386,6 +386,20 @@ def test_duty_is_done_while_the_planner_thinks(tmp_path):
         n = len(did)
         await asyncio.sleep(2.3)
         assert len(did) == n, "a duty outlived its goal"
+        await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_a_duty_set_while_only_watching_gets_a_goal(tmp_path):
+    """After a restart in the middle of a game nothing has a goal yet, and Paul still has to eat."""
+    async def run():
+        rt, did = make(tmp_path, Models([], []))
+        decision = ReflectionDecision.model_validate_json(plan('set_duty paul every=2: type "worm"\n1. Go on with the game'))
+        rest = await rt._quick(decision, None)
+        assert rest.next_action_plan == "1. Go on with the game"
+        assert rt._open_goal is not None and rt._open_goal.status == "paused"
+        await until(lambda: 'type "worm"' in did, timeout=4)
         await rt.aclose()
 
     asyncio.run(run())
