@@ -152,3 +152,34 @@ def test_clip_waits_for_the_copy(monkeypatch):
     assert hands.clip()[0] == "new" and time.monotonic() - t0 < 0.3
     t0 = time.monotonic()
     assert hands.clip()[0] == "new" and time.monotonic() - t0 < 0.02  # no copy under way: at once
+
+
+def test_two_keys_at_once_and_none_left_down(posted):
+    code = lambda e: (Q.CGEventGetIntegerValueField(e, Q.kCGKeyboardEventKeycode), Q.CGEventGetType(e) == Q.kCGEventKeyDown)
+    hands.press("Q", "p")
+    hands.press("q")  # is down already
+    hands.release("q")
+    hands.release("o")
+    assert [code(e) for e in posted] == [(12, True), (35, True), (12, False)]
+    hands.let_go()
+    assert code(posted[-1]) == (35, False) and not hands._pressed
+    posted.clear()
+    hands.down(10, 10)
+    hands.let_go()
+    assert Q.CGEventGetType(posted[-1]) == Q.kCGEventLeftMouseUp
+    hands._holding = 0
+
+
+def test_read(monkeypatch):
+    from PIL import Image, ImageDraw, ImageFont
+
+    im = Image.new("RGB", (hands.W, hands.H), "#87a5c0")
+    d = ImageDraw.Draw(im)
+    font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 22)
+    d.text((560, 100), "12.7 metres", fill="white", font=font)
+    d.text((300, 400), "Press Space to restart", fill="black", font=font)
+    pixels = np.asarray(im)
+    monkeypatch.setattr(hands, "screen", lambda x, y, w, h: pixels[y : y + h, x : x + w])
+    got = hands.read(500, 80, 260, 60)
+    assert [t for t, _, _ in got] == ["12.7 metres"] and abs(got[0][1] - 615) < 12 and abs(got[0][2] - 112) < 8
+    assert [t for t, _, _ in hands.read()] == ["12.7 metres", "Press Space to restart"]

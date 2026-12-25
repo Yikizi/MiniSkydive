@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build MiniSkydive.app into app/build/ and register the local Python brain path.
+# Build MiniSkydive.app into app/build.noindex/ and register the local Python brain path.
 set -eu
 cd "$(dirname "$0")/.."
 ROOT="$(cd .. && pwd)"
@@ -13,7 +13,7 @@ if [ -z "$SIGN_ID" ]; then
     SIGN_ID="Skydive-Agent Dev"
   fi
 fi
-OUT="${SKYDIVE_BUNDLE_OUT:-build}"
+OUT="${SKYDIVE_BUNDLE_OUT:-build.noindex}"  # .noindex: Spotlight does not offer it as a second app
 
 mkdir -p "$OUT"
 stage="$(mktemp -d "$OUT/.bundle.XXXXXXXX")"

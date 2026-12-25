@@ -11,7 +11,7 @@ if [ -f "$ROOT/.env.local" ]; then
   set +a
 fi
 
-APP="$ROOT/app/build/MiniSkydive.app"
+APP="$ROOT/app/build.noindex/MiniSkydive.app"
 LOG_DIR="$HOME/Library/Logs/Skydive-Agent"
 LOG_FILE="$LOG_DIR/brain.log"
 CONFIG_FILE="${SKYDIVE_CONFIG_FILE:-$ROOT/config.toml}"

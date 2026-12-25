@@ -55,7 +55,7 @@ def tools(tmp_path):
     film(tmp_path / "video", start)
     rows = [
         {"ts": start + 0.5, "kind": "user_input", "source": "voice", "text": "park the car"},
-        {"ts": start + 1, "kind": "fast_action", "raw": "click 5 5", "results": [{"raw": "click 5 5", "ok": True}]},
+        {"ts": start + 1, "kind": "fast_action", "raw": "click 5 5", "results": [{"raw": "click 5 5", "ok": True, "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start + 1)) + ".250"}]},
         {"ts": start + 9, "kind": "bash", "command": "$PY - <<'PY'\nfrom hands import *\nclick(1,2)\nPY", "elapsed_ms": 1500, "exit_code": 0, "stdout": "ok"},
         {"ts": start + 300, "kind": "user_input", "source": "voice", "text": "later"},
     ]

@@ -36,7 +36,10 @@ def end_with_caller(conn):
     except OSError:
         gone = True
     if gone and not done.is_set():
-        os.killpg(0, signal.SIGKILL)
+        try:
+            hands.let_go()
+        finally:
+            os.killpg(0, signal.SIGKILL)
 
 
 def receive(conn):

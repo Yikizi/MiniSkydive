@@ -112,6 +112,18 @@ def picture(t, box=None):
 
 
 # ---------------------------------------------------------------- what was done
+def _ts(value, otherwise: float) -> float:
+    """A time from the log: a number, or "2026-12-25 18:13:05.585"."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return datetime.datetime.fromisoformat(value).timestamp()
+    except (TypeError, ValueError):
+        return otherwise
+
+
 def events(t0=-30, t1=0) -> list[tuple[float, str]]:
     """(time, what) of everything the agent and the user did."""
     t0, t1, out = at(t0), at(t1), []
@@ -132,7 +144,7 @@ def events(t0=-30, t1=0) -> list[tuple[float, str]]:
         elif kind == "fast_action":
             for r in e.get("results") or []:
                 raw = str(r.get("raw") or r.get("command") or r.get("verb") or "")
-                out.append((float(r.get("ts") or t), f"TERRA: {raw[:120]}" + ("" if r.get("ok", True) else " FAILED")))
+                out.append((_ts(r.get("ts"), t), f"TERRA: {raw[:120]}" + ("" if r.get("ok", True) else " FAILED")))
             if not e.get("results") and str(e.get("raw", "")).startswith("# duty"):
                 out.append((t, f"DUTY: {e['raw'][7:120]}"))
         elif kind == "bash":

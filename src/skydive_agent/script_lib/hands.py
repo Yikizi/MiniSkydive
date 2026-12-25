@@ -14,11 +14,13 @@ import atexit
 import math
 import mmap
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 
 import numpy as np
 import Quartz as Q
@@ -390,6 +392,7 @@ def move(x, y) -> None:
 def down(x, y) -> None:
     global _holding
     _check()
+    _did((x, y))
     _holding += 1
     _mouse(Q.kCGEventLeftMouseDown, x, y)
 
@@ -445,6 +448,7 @@ def _key(code, is_down, flags) -> None:
     _post(e)
 
 
+_pressed: list[str] = []  # keys that are down now
 _copied = None  # the clipboard's change count from before the last Cmd+C
 
 
@@ -465,11 +469,75 @@ def key(combo, hold=0.005) -> None:
     for m in mods:
         flags |= _MODS[m]
     _did(typing=True)
+    _pressed.append(name)
     _key(_KEYS[name], True, flags)
     try:
         _sleep(hold)
     finally:
+        if name in _pressed:
+            _pressed.remove(name)
         _key(_KEYS[name], False, 0)  # a key up that carries Cmd would leave Cmd held
+
+
+def press(*names) -> None:
+    """Hold these keys down, several at once, until release(): press("q", "p"); time.sleep(0.4); release("q")."""
+    _check()
+    if not _pressed and threading.current_thread() is threading.main_thread():
+        with suppress(ValueError):  # stopped from outside: leave no key down
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    for name in names:
+        if name.lower() not in _pressed:
+            _pressed.append(name.lower())
+            _did(typing=True)
+            _key(_KEYS[name.lower()], True, 0)
+
+
+def release(*names) -> None:
+    """Let go of these keys, or of all. Happens by itself when the script ends."""
+    for name in [n.lower() for n in names] or list(_pressed):
+        if name in _pressed:
+            _pressed.remove(name)
+            _key(_KEYS[name], False, 0)
+
+
+def let_go() -> None:
+    """The script is about to be killed: leave no key and no mouse button down."""
+    release()
+    if _holding:
+        _mouse(Q.kCGEventLeftMouseUp, *(_pointer or (0, 0)))
+
+
+atexit.register(let_go)
+
+
+def read(x=0, y=0, w=None, h=None) -> list[tuple[str, int, int]]:
+    """The text in a region, top to bottom: [(text, x, y of its middle), ...]. Made by macOS, so it can misread; takes 0.1 to 0.5 s."""
+    global _vision
+    x, y, w, h = _region(x, y, w, h)
+    a = screen(x, y, w, h)
+    k = 1 if w > 700 else 2 if w > 350 else 3  # small text is read better enlarged
+    a = np.dstack([a.repeat(k, 0).repeat(k, 1), np.full((h * k, w * k), 255, np.uint8)])
+    import objc
+
+    if not _vision:
+        _vision = {}
+        objc.loadBundle("Vision", _vision, bundle_path="/System/Library/Frameworks/Vision.framework", scan_classes=False)
+    with objc.autorelease_pool():
+        provider = Q.CGDataProviderCreateWithCFData(a.tobytes())
+        image = Q.CGImageCreate(w * k, h * k, 8, 32, w * k * 4, Q.CGColorSpaceCreateWithName(Q.kCGColorSpaceSRGB),
+                                Q.kCGImageAlphaNoneSkipLast, provider, None, False, Q.kCGRenderingIntentDefault)
+        request = objc.lookUpClass("VNRecognizeTextRequest").alloc().init()
+        request.setUsesLanguageCorrection_(False)
+        objc.lookUpClass("VNImageRequestHandler").alloc().initWithCGImage_options_(image, {}).performRequests_error_([request], None)
+        out = []
+        for r in request.results() or []:
+            b = r.boundingBox()
+            out.append((str(r.topCandidates_(1)[0].string()), round(x + (b.origin.x + b.size.width / 2) * w),
+                        round(y + (1 - b.origin.y - b.size.height / 2) * h)))
+    return sorted(out, key=lambda t: (t[2] // 8, t[1]))
+
+
+_vision = None
 
 
 def write(text, pause=0.004) -> None:
@@ -505,5 +573,5 @@ def clip(text=None, html=None):
 
 __all__ = [
     "W", "H", "screen", "frames", "pixel", "hexat", "rgb", "near", "mask", "find", "wait_until", "wait_color", "wait_change", "front",
-    "follow", "settle", "patient", "move", "down", "up", "click", "drag", "scroll", "key", "write", "clip", "time", "np",
+    "follow", "settle", "patient", "move", "down", "up", "click", "drag", "scroll", "key", "press", "release", "read", "write", "clip", "time", "np",
 ]

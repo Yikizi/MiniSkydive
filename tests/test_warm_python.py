@@ -97,3 +97,24 @@ def test_stopping_and_what_is_left_running(tmp_path):
         assert await ended(spare.proc.pid)
 
     asyncio.run(go())
+
+
+def test_stopping_lets_go_of_the_keys(tmp_path):
+    async def go():
+        tools = ScriptTools(tmp_path)
+        tools.warm_up()
+        await ready(tools)
+        code = (
+            "import hands, time\nhands.front = lambda: (hands._app, '')\n"
+            "hands._post = lambda e: open('keys.txt', 'a').write(str(hands.Q.CGEventGetType(e)) + ' ')\n"
+            "hands.press('q', 'p')\ntime.sleep(20)"
+        )
+        script = await tools.begin(parse_tool_call(f"run_bash[background] $PY - <<'PY'\n{code}\nPY"))
+        out, end = tmp_path / "keys.txt", time.monotonic() + 5
+        while (not out.exists() or len(out.read_text().split()) < 2) and time.monotonic() < end:
+            await asyncio.sleep(0.02)
+        await tools.runner.stop([tools.runner.running()[0]])
+        assert out.read_text().split() == ["10", "10", "11", "11"], script
+        await tools.runner.stop_task()
+
+    asyncio.run(go())
