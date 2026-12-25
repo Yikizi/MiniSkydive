@@ -21,8 +21,12 @@ done = threading.Event()
 
 def end_with_parent():
     while not used.wait(2):
-        if os.getppid() == 1:
-            os._exit(0)
+        if os.getppid() == 1:  # the backend was killed and could not clean up
+            os.unlink(path)
+            try:
+                os.rmdir(os.path.dirname(path))
+            finally:
+                os._exit(0)
 
 
 def end_with_caller(conn):
