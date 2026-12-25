@@ -65,8 +65,10 @@ class LLMConfig:
     # Subscription providers (dialect "codex" | "claude_code" | "antigravity"); "" = the provider's default model
     agent_fast_model: str = ""
     agent_smart_model: str = ""
+    agent_look_model: str = ""  # answers the yes/no questions of duties
     agent_fast_effort: str = "low"
     agent_smart_effort: str = "medium"
+    agent_smart_priority: bool = False
     fallback_base_url: str = ""
     fallback_model: str = ""
     fallback_api_key_value: str = ""

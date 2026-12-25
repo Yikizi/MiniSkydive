@@ -642,6 +642,7 @@ class SkydiveAppSession:
         tools = self.runtime.tools
         tools.feed = ScreenFeed(self.emit, busy=lambda: any(s.hands or s.reflex for s in tools.runner.running()))
         self._feed_task: asyncio.Task[str] | None = None
+        self._restore_task: asyncio.Task[None] | None = None
 
     def _now(self) -> float:
         return round(time.monotonic() - self._t0, 6)
@@ -909,7 +910,7 @@ class SkydiveAppSession:
         try:
             if ev.type == "task.started":
                 self._step_fast_said = False
-                if ev.data.get("source") == "screen_watch":
+                if ev.data.get("source") in ("screen_watch", "reminder"):
                     self._task_serial += 1
                     tid = str(self._task_serial)
                     self._active_task_id = tid
@@ -1608,6 +1609,11 @@ class SkydiveAppSession:
             print(f"[LLM] Warm-up warning: {exc}", flush=True)
             await self.emit("error", code="llm", message=str(exc)[:200])
 
+    async def _restore_upkeep(self) -> None:
+        """Reminders and duties outlive a restart."""
+        if text := await self.runtime.upkeep.restore():
+            await self.runtime._say(0, text)
+
     async def _prewarm_asr(self) -> None:
         try:
             await self.runtime.asr.prewarm()  # type: ignore[attr-defined]
@@ -1652,6 +1658,7 @@ class SkydiveAppSession:
                 self._esc_monitor = mon
                 print("[ESC] Global physical Esc monitor active (Esc=stop task, Esc×2=pause 24/7)", flush=True)
             self._local_watch_task = asyncio.create_task(self._local_screen_watch_loop())
+        self._restore_task = asyncio.create_task(self._restore_upkeep())
         try:
             while True:
                 msg = await self.ws.receive()

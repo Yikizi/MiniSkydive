@@ -43,6 +43,7 @@ from ..llm.client import DualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
+from .upkeep import Upkeep
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _GOAL_MARK = re.compile(r"^\s*#\s*goal:\s*(keep|new|stop)\b", re.I | re.M)
@@ -67,6 +68,23 @@ def _front_window() -> str:
     return ""
 
 
+def _crop(jpeg: bytes, box: tuple[int, int, int, int] | None) -> bytes:
+    """A part of the screenshot, small ones enlarged: a small model reads them better."""
+    if box is None:
+        return jpeg
+    with Image.open(io.BytesIO(jpeg)) as im:
+        x, y, w, h = box
+        left, top, right, bottom = max(0, x), max(0, y), min(im.width, x + w), min(im.height, y + h)
+        if right - left < 4 or bottom - top < 4:
+            return jpeg
+        part = im.convert("RGB").crop((left, top, right, bottom))
+    if (k := min(3.0, 900 / max(part.size))) > 1.2:
+        part = part.resize((round(part.width * k), round(part.height * k)), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    part.save(out, "JPEG", quality=88)
+    return out.getvalue()
+
+
 @dataclass
 class Duty:
     """Something that has to keep happening while the goal is open, whatever the models are busy with."""
@@ -80,9 +98,20 @@ class Duty:
     last: float = field(default_factory=time.monotonic)
     runs: int = 0
     problem: str = ""
+    line: str = ""
+    look: str = ""  # a small model answers this about the screen; only a yes lets the commands run
+    at: tuple[int, int, int, int] | None = None
+    looking: asyncio.Task[None] | None = None
+    yes_at: float = -1e9
+    answer: str = ""
+    helped: float = -1e9
 
     def describe(self) -> str:
         ago = time.monotonic() - self.last
+        if self.look:
+            late = f"; {self.problem}" if self.problem else ""
+            return (f"- {self.name}: every {self.every_s:g}s asks {self.look[:120]!r}, last answer {ago:.0f}s ago: {self.answer or 'none yet'}; "
+                    f"done {self.runs} times{late}. On yes it does: {self.body[:120]}")
         late = f"; NOT DONE for {ago:.0f}s: {self.problem}" if self.problem else ""
         return f"- {self.name}: every {self.every_s:g}s, done {self.runs} times, last {ago:.0f}s ago{late}. It does: {self.body[:120]}"
 
@@ -182,6 +211,7 @@ class SkyDiveRuntime:
         self._hands_free.set()
         self._duty_lock = asyncio.Lock()
         self._duty_task: asyncio.Task[None] | None = None
+        self.upkeep = Upkeep(self)
         self.last_action_finished_at: float = 0.0
         self._pending_partial_text: str | None = None
         self._partial_requeue_task: asyncio.Task[Any] | None = None
@@ -648,6 +678,8 @@ class SkyDiveRuntime:
         self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
         if not interrupted:
             self._open_goal = None
+            if reason != "shutdown":
+                self.upkeep.clear()
             await self.tools.runner.stop_task(reflexes=True)
         self._drop_queued_partial()
         task = self._active_task
@@ -978,7 +1010,7 @@ class SkyDiveRuntime:
 
     # ------------------------------------------------------------ core loop
     def _tools_note(self) -> str:
-        return (self.tools.note() if self.cfg.agent.allow_slow_bash else "") + self._duty_note()
+        return (self.tools.note() + self.upkeep.note() if self.cfg.agent.allow_slow_bash else "") + self._duty_note()
 
     def _duty_note(self) -> str:
         duties = self._open_goal.duties.values() if self._open_goal is not None else ()
@@ -988,7 +1020,7 @@ class SkyDiveRuntime:
         """What the fast model has to know every turn: who else is using the mouse and keyboard."""
         hands = [s.name for s in self.tools.runner.running() if s.hands]
         busy = f"The script {', '.join(hands)} is using the mouse and keyboard now: only `wait` until it ends.\n" if hands else ""
-        return busy + self._duty_note()
+        return busy + self.upkeep.fast_note() + self._duty_note()
 
     def _set_duty(self, call: ToolCall, goal: OpenGoal) -> str:
         tool = parse_tool_call(call.body)
@@ -1001,10 +1033,63 @@ class SkyDiveRuntime:
                 commands.append(cmd)
         elif tool.kind not in ("bash", "skill"):
             return f"Duty {call.name} NOT set: a duty is executor commands or one run_skill."
-        goal.duties[call.name] = Duty(call.name, call.every_s, call.body, commands, tool, _front_window())
+        goal.duties[call.name] = Duty(
+            call.name, call.every_s, call.body, commands, tool, _front_window(), line=call.line, look=call.look, at=call.at
+        )
+        self._ensure_duty_loop()
+        self.upkeep.ensure()
+        asks = f", but only when a look at the screen says yes to {call.look!r}" if call.look else ""
+        return f"Duty {call.name} is set, every {call.every_s:g}s{asks}, first in {call.every_s:g}s."
+
+    def _ensure_duty_loop(self) -> None:
         if self._duty_task is None or self._duty_task.done():
             self._duty_task = asyncio.create_task(self._duty_loop())
-        return f"Duty {call.name} is set, every {call.every_s:g}s, first in {call.every_s:g}s."
+
+    async def _quiet_frame(self) -> ScreenFrame | None:
+        """The screen now, without a word in the history: a duty looks often."""
+        try:
+            if self._fresh_frame_provider is not None:
+                got = self._fresh_frame_provider(self._frame_seq + 1)
+                got = await got if inspect.isawaitable(got) else got
+                if got is not None:
+                    return got
+            if self._frame_provider is not None:
+                return await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
+        except Exception as exc:
+            print(f"[DUTY] no picture: {exc}", flush=True)
+        return self._latest_frame
+
+    async def _duty_look(self, duty: Duty) -> None:
+        """Let the small model look. It works beside everything else; only the commands need the mouse and keyboard."""
+        t0 = time.monotonic()
+        try:
+            async with asyncio.timeout(15):
+                if duty.window and (now := await asyncio.to_thread(_front_window)) != duty.window:
+                    duty.problem = f"{now[:60]!r} is in front instead of {duty.window[:60]!r}"
+                    duty.last = t0 - duty.every_s + 2
+                    return
+                frame = await self._quiet_frame()
+                if frame is None:
+                    raise RuntimeError("no picture of the screen")
+                jpeg = await asyncio.to_thread(_crop, frame.jpeg_bytes, duty.at)
+                said = (await self.llm.look(f"{duty.look}\nWhat is done on yes: {duty.body[:200]}", jpeg)).strip()  # type: ignore[attr-defined]
+        except Exception as exc:
+            duty.problem = f"could not look: {str(exc)[:100] or type(exc).__name__}"
+            duty.last = time.monotonic() - duty.every_s + 5
+            return
+        duty.answer, duty.problem = said[:160], ""
+        words = re.findall(r"\b(yes|no|help)\b", said, re.I)
+        meaning = words[-1].lower() if words else "help"  # it says what it sees first, then decides
+        print(f"[DUTY] {duty.name} looked in {time.monotonic() - t0:.1f}s: {said[:100]}", flush=True)
+        if meaning == "yes":
+            duty.yes_at = time.monotonic()
+            return
+        duty.last = time.monotonic()
+        if meaning == "help" and time.monotonic() - duty.helped > 60:
+            duty.helped = time.monotonic()
+            goal = self._open_goal
+            self.upkeep.due.append((f"{duty.name}: the duty needs you: {said[:200]}", goal.text if goal is not None else ""))
+            self.upkeep.ensure()
 
     async def _duty_loop(self) -> None:
         """Covers the times when no turn of the main loop comes by: planning, scripts, waiting for the user."""
@@ -1012,6 +1097,10 @@ class SkyDiveRuntime:
             if goal.status == "paused" and time.monotonic() - goal.touched > _PAUSED_GOAL_S:
                 goal.duties.clear()
                 return
+            for duty in goal.duties.values():
+                now = time.monotonic()
+                if duty.look and now - duty.last >= duty.every_s and now - duty.yes_at > 8 and (duty.looking is None or duty.looking.done()):
+                    duty.looking = asyncio.create_task(self._duty_look(duty))
             if self._hands_free.is_set():
                 await self._run_due_duties()
             await asyncio.sleep(0.1)
@@ -1024,6 +1113,8 @@ class SkyDiveRuntime:
             for duty in list(goal.duties.values()):
                 if time.monotonic() - duty.last < duty.every_s:
                     continue
+                if duty.look and time.monotonic() - duty.yes_at > 8:
+                    continue  # nobody has said yes, or too long ago
                 if any(s.hands for s in self.tools.runner.running()):
                     duty.problem = "a script is using the mouse and keyboard"
                     continue
@@ -1040,7 +1131,7 @@ class SkyDiveRuntime:
                         results.append(await self.executor.execute(cmd, self._latest_frame))
                         await asyncio.sleep(0.03)
                     duty.problem = next((r.error or "failed" for r in results if not r.ok), "")
-                duty.last, duty.runs = time.monotonic(), duty.runs + 1
+                duty.last, duty.runs, duty.yes_at = time.monotonic(), duty.runs + 1, -1e9
                 print(f"[DUTY] {duty.name} #{duty.runs} {duty.problem or 'ok'}", flush=True)
                 self.history.log_actions(0, f"# duty {duty.name}: {duty.body}", results)
 
@@ -1058,6 +1149,10 @@ class SkyDiveRuntime:
                     self._open_goal.status, self._open_goal.touched = "paused", time.monotonic()
                 goal = tracked or self._open_goal
                 text = self._set_duty(call, goal) if goal is not None else "No open goal to set a duty for."
+            elif call.kind == "remind":
+                text = self.upkeep.set(call, tracked or self._open_goal)
+            elif call.kind == "drop_reminder":
+                text = self.upkeep.drop(call.name)
             elif call.kind == "drop_duty":
                 had = tracked.duties.pop(call.name, None) if tracked is not None else None
                 text = f"Duty {call.name} dropped." if had else f"There is no duty {call.name}."
@@ -1721,10 +1816,12 @@ class SkyDiveRuntime:
                     # The user spoke while a goal was open, and Terra has said what the words mean for that goal.
                     mark = _GOAL_MARK.search(raw_action_text)
                     meaning = mark.group(1).lower() if mark else ("keep" if carry.status == "interrupted" else "new")
+                    if source == "reminder":
+                        meaning = "keep"  # nobody has changed the goal
                     script, was_interrupted = carry.script, carry.status == "interrupted"
                     print(f"[GOAL] {meaning}: {carry.text[:80]!r}", flush=True)
                     if meaning == "keep":
-                        carry.notes.append(utterance)
+                        carry.notes.append(f"(not the user) {utterance}" if source == "reminder" else utterance)
                         carry.status, carry.touched = "running", time.monotonic()
                         goal = carry.prompt()
                         self._current_goal = goal
@@ -2284,6 +2381,7 @@ class SkyDiveRuntime:
                 self._partial_requeue_task = asyncio.create_task(self.submit_partial_speech(queued, wait=False))
 
     async def aclose(self) -> None:
+        await self.upkeep.close()
         self._open_goal = None
         if self._duty_task is not None:
             self._duty_task.cancel()
