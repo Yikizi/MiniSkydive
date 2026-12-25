@@ -154,7 +154,7 @@ def events(t0=-30, t1=0) -> list[tuple[float, str]]:
         elif kind == "reflection":
             d = e.get("decision") or {}
             out.append((t, f"ASTRA decides: {str(d.get('next_action_plan') or ('done' if d.get('task_completed') else ''))[:120]}".replace("\n", " ")))
-    return sorted(x for x in out if t0 <= x[0] <= t1)
+    return sorted((t, " ".join(what.split())) for t, what in out if t0 <= t <= t1)  # one line each: they become labels
 
 
 def changes(t0=-30, t1=0, box=None, amount=0.002) -> list[tuple[float, float, tuple[int, int, int, int], float]]:
