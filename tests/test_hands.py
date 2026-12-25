@@ -99,6 +99,17 @@ def test_click_lands_on_the_screenshot_point(posted):
     assert len(posted) == 2 and abs(p.x / hands._sx - 640) < 1 and abs(p.y / hands._sy - 400) < 1
 
 
+def test_everything_is_marked_as_the_agents(posted):
+    from skydive_agent.actions.esc_monitor import APP_EVENT_TAG
+
+    hands.key("esc")
+    hands.click(100, 100)
+    hands.write("a")
+    hands.scroll(10)
+    assert len(posted) == 7
+    assert {Q.CGEventGetIntegerValueField(e, Q.kCGEventSourceUserData) for e in posted} == {APP_EVENT_TAG}
+
+
 def test_keys_leave_no_modifier_held(posted):
     hands.key("cmd+a")
     hands.write("õ 🐛")

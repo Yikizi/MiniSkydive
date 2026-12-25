@@ -290,11 +290,19 @@ def _check() -> None:
         sys.exit(f"hands: stopped, {front()[0]!r} is in front instead of {_app!r}")
 
 
+_TAG = 0x05C7D1FE  # MiniSkydiveConstants.syntheticEventTag: this came from the agent, so an Esc is not the user's
+
+
+def _post(e) -> None:
+    Q.CGEventSetIntegerValueField(e, Q.kCGEventSourceUserData, _TAG)
+    Q.CGEventPost(Q.kCGHIDEventTap, e)
+
+
 def _mouse(kind, x, y, button=Q.kCGMouseButtonLeft, n=1) -> None:
     e = Q.CGEventCreateMouseEvent(None, kind, (x * _sx, y * _sy), button)
     Q.CGEventSetIntegerValueField(e, Q.kCGMouseEventClickState, n)
     Q.CGEventSetFlags(e, 0)
-    Q.CGEventPost(Q.kCGHIDEventTap, e)
+    _post(e)
 
 
 def move(x, y) -> None:
@@ -340,14 +348,14 @@ def drag(points, seconds=0.3) -> None:
 def scroll(dy, dx=0) -> None:
     """Pixels; positive dy scrolls down."""
     _check()
-    Q.CGEventPost(Q.kCGHIDEventTap, Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitPixel, 2, int(-dy), int(-dx)))
+    _post(Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitPixel, 2, int(-dy), int(-dx)))
 
 
 def _key(code, is_down, flags) -> None:
     e = Q.CGEventCreateKeyboardEvent(None, code, is_down)
     keep = Q.CGEventGetFlags(e) & ~(_MODS["cmd"] | _MODS["ctrl"] | _MODS["alt"] | _MODS["shift"])
     Q.CGEventSetFlags(e, keep | flags)
-    Q.CGEventPost(Q.kCGHIDEventTap, e)
+    _post(e)
 
 
 def key(combo, hold=0.005) -> None:
@@ -373,7 +381,7 @@ def write(text, pause=0.004) -> None:
             e = Q.CGEventCreateKeyboardEvent(None, 0, is_down)
             Q.CGEventKeyboardSetUnicodeString(e, len(part.encode("utf-16-le")) // 2, part)
             Q.CGEventSetFlags(e, 0)
-            Q.CGEventPost(Q.kCGHIDEventTap, e)
+            _post(e)
         time.sleep(pause)
 
 
