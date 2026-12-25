@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from ..llm.screen_diff import mark
 from ..actions.bash_tool import BashExecResult
 from ..context.history_store import HistoryRecallResult
 from ..context.memory import SharedKVCacheMemory32K
@@ -192,7 +193,7 @@ class PostActionReflector:
     ) -> ReflectionReport:
         """Feed slow-model bash stdout/stderr/exit_code back into the shared append-only memory."""
         has_screen = frame is not None
-        pictures = [ScreenFrame(jpeg_bytes=jpeg, width=0, height=0) for _, jpeg in bash_result.pictures]
+        pictures = [ScreenFrame(jpeg_bytes=mark(jpeg), width=0, height=0) for _, jpeg in bash_result.pictures]
         shown = (
             "\nPictures your script showed, in this order, after any screenshot (they are not the screen now):\n"
             + "\n".join(f"{i}. {label}" for i, (label, _) in enumerate(bash_result.pictures, 1))

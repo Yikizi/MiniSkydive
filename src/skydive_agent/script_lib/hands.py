@@ -10,6 +10,7 @@ Clicks and keys stop the script when another app comes to the front; call follow
 """
 from __future__ import annotations
 
+import atexit
 import math
 import mmap
 import os
@@ -21,6 +22,10 @@ import time
 
 import numpy as np
 import Quartz as Q
+
+import calm
+
+_sleep = getattr(time.sleep, "real", time.sleep)
 
 _display = Q.CGMainDisplayID()
 _bounds = Q.CGDisplayBounds(_display)
@@ -97,10 +102,17 @@ class _Feed:
             os.close(fd)
         # Views, not struct: struct reads byte by byte and could catch a number that is only half changed.
         self.u32, self.u64, self.f64 = (np.frombuffer(self.mem, t, count=n) for t, n in ((np.uint32, 1024), (np.uint64, 512), (np.float64, 512)))
+        self.name, self._ring = name, None
         magic, _, w, h, self.slots = (int(v) for v in self.u32[:5])
         if magic != 0x4B534D46 or (w, h) != (W, H):
             raise OSError("another picture size")
         self.pictures = np.frombuffer(self.mem, np.uint8, offset=4096, count=self.slots * h * w * 4).reshape(self.slots, h, w, 4)
+
+    def ring(self):
+        """The same pictures for calm.settle."""
+        if self._ring is None:
+            self._ring = calm.Pictures(self.mem, W, H, self.slots, self.name)
+        return self._ring
 
     def alive(self) -> bool:
         return self.u32[1] == 1 and time.time() - self.f64[4] < 3
@@ -113,7 +125,7 @@ class _Feed:
                 return True
             if self.u32[1] == 2 or (not self.f64[4] and waited > 0.5):
                 break
-            time.sleep(0.005)
+            _sleep(0.005)
         return False
 
     def newest(self) -> int:
@@ -176,12 +188,14 @@ def frames(x=0, y=0, w=None, h=None, seconds=10.0):
         if last is not None and time.time() - given > 0.25:
             given = time.time()
             yield given, last
-        time.sleep(0.001)
+        feed.ring().wait(0.05)
 
 
 def screen(x=0, y=0, w=None, h=None) -> np.ndarray:
     """Pixels of a region as an array [row, column, rgb]. A small region is much faster than the whole screen."""
     x, y, w, h = _region(x, y, w, h)
+    if _patient and _acted:
+        settle()
     while feed := _feed():
         if got := feed.read(feed.newest(), x, y, w, h):
             return got[1]
@@ -251,7 +265,7 @@ def wait_until(check, timeout=30.0, every=0.004):
     while time.perf_counter() < end:
         if got := check():
             return got
-        time.sleep(every)
+        _sleep(every)
     return None
 
 
@@ -286,9 +300,73 @@ def follow() -> str:
 
 
 def _check() -> None:
+    if _patient and _acted:
+        settle()
     if front()[0] != _app:
         sys.exit(f"hands: stopped, {front()[0]!r} is in front instead of {_app!r}")
 
+
+# ---------------------------------------------------------------- waiting for the result
+_acted = 0.0  # time.time() of the last input whose result nobody has waited for
+_pointer = None
+_typing = False
+_holding = 0
+_patient = False
+_slept: list[tuple[float, float]] = []  # (length of a fixed sleep after an input, how much of it was needed)
+
+
+def _did(pointer=None, typing=False) -> None:
+    global _acted, _pointer, _typing
+    _acted, _pointer, _typing = time.time(), pointer, typing
+
+
+def settle(at=None, react=0.3, most=3.0) -> bool:
+    """Wait until the last click or key has had its result: the screen has changed and is calm again. True if it changed.
+    What moved before does not count, nor does a button that only lights up. at=(x, y, w, h): only a change there counts."""
+    global _acted
+    since, _acted = _acted or time.time(), 0.0
+    if not (feed := _feed()):
+        _sleep(0.3)
+        return True
+    return calm.settle(feed.ring(), since, pointer=_pointer, typing=_typing, at=at, react=react, most=most).reacted
+
+
+def patient(on=True) -> None:
+    """From now on every click, key and look first waits until the one before has had its result. For menus, forms, pages."""
+    global _patient
+    _patient = on
+
+
+def _watched_sleep(seconds) -> None:
+    """time.sleep, which also measures how much of a sleep after an input was needed."""
+    global _acted
+    end = time.time() + seconds
+    if seconds >= 0.08 and _acted and not _holding and threading.current_thread() is threading.main_thread() and (feed := _live or None):
+        since, _acted = _acted, 0.0
+        try:
+            r = calm.settle(feed.ring(), since, pointer=_pointer, typing=_typing, most=seconds)
+            if len(_slept) < 200 and r.why != "no picture":
+                _slept.append((seconds, min(seconds, r.took) if r.calm else seconds))
+        except (ValueError, OSError):
+            pass
+    _sleep(max(0.0, end - time.time()))
+
+
+_watched_sleep.real = _sleep
+time.sleep = _watched_sleep
+
+
+def _report() -> None:
+    total, needed = sum(s for s, _ in _slept), sum(n for _, n in _slept)
+    if total - needed > 0.4:
+        print(f"[hands] {len(_slept)} fixed sleeps after clicks and keys took {total:.1f} s; the results were there after {needed:.1f} s. "
+              "settle() waits for exactly that, patient() does it by itself.", file=sys.stderr)
+    _slept.clear()
+
+
+atexit.unregister(globals().get("_report_registered") or _report)
+_report_registered = _report
+atexit.register(_report)
 
 _TAG = 0x05C7D1FE  # MiniSkydiveConstants.syntheticEventTag: this came from the agent, so an Esc is not the user's
 
@@ -310,11 +388,16 @@ def move(x, y) -> None:
 
 
 def down(x, y) -> None:
+    global _holding
     _check()
+    _holding += 1
     _mouse(Q.kCGEventLeftMouseDown, x, y)
 
 
 def up(x, y) -> None:
+    global _holding
+    _holding = max(0, _holding - 1)
+    _did((x, y))
     _mouse(Q.kCGEventLeftMouseUp, x, y)
 
 
@@ -322,15 +405,17 @@ def click(x, y, times=1, right=False, hold=0.003) -> None:
     _check()
     a, b, button = (Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp, Q.kCGMouseButtonRight) if right else (
         Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp, Q.kCGMouseButtonLeft)
+    _did((x, y))
     for n in range(1, times + 1):
         _mouse(a, x, y, button, n)
-        time.sleep(hold)
+        _sleep(hold)
         _mouse(b, x, y, button, n)
 
 
 def drag(points, seconds=0.3) -> None:
     """Drag through [(x, y), ...]."""
     _check()
+    _did(points[-1])
     (x, y), steps = points[0], max(2, int(seconds / 0.008))
     _mouse(Q.kCGEventLeftMouseDown, x, y)
     try:
@@ -340,14 +425,16 @@ def drag(points, seconds=0.3) -> None:
             (ax, ay), (bx, by) = points[k], points[k + 1]
             x, y = ax + (bx - ax) * (t - k), ay + (by - ay) * (t - k)
             _mouse(Q.kCGEventLeftMouseDragged, x, y)
-            time.sleep(seconds / steps)
+            _sleep(seconds / steps)
     finally:
+        _did((x, y))
         _mouse(Q.kCGEventLeftMouseUp, x, y)
 
 
 def scroll(dy, dx=0) -> None:
     """Pixels; positive dy scrolls down."""
     _check()
+    _did()
     _post(Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitPixel, 2, int(-dy), int(-dx)))
 
 
@@ -377,9 +464,10 @@ def key(combo, hold=0.005) -> None:
     flags = 0
     for m in mods:
         flags |= _MODS[m]
+    _did(typing=True)
     _key(_KEYS[name], True, flags)
     try:
-        time.sleep(hold)
+        _sleep(hold)
     finally:
         _key(_KEYS[name], False, 0)  # a key up that carries Cmd would leave Cmd held
 
@@ -387,6 +475,7 @@ def key(combo, hold=0.005) -> None:
 def write(text, pause=0.004) -> None:
     """Type text, any characters."""
     _check()
+    _did(typing=True)
     for i in range(0, len(text), 12):
         part = text[i : i + 12]
         for is_down in (True, False):
@@ -394,7 +483,7 @@ def write(text, pause=0.004) -> None:
             Q.CGEventKeyboardSetUnicodeString(e, len(part.encode("utf-16-le")) // 2, part)
             Q.CGEventSetFlags(e, 0)
             _post(e)
-        time.sleep(pause)
+        _sleep(pause)
 
 
 def clip(text=None, html=None):
@@ -404,7 +493,7 @@ def clip(text=None, html=None):
     if text is None and html is None:
         before, _copied, end = _copied, None, time.monotonic() + 0.8
         while before is not None and p.changeCount() == before and time.monotonic() < end:
-            time.sleep(0.005)  # nothing was selected: it gives up and returns what is there
+            _sleep(0.005)  # nothing was selected: it gives up and returns what is there
         return p.stringForType_("public.utf8-plain-text"), p.stringForType_("public.html")
     p.clearContents()
     if text is not None:
@@ -416,5 +505,5 @@ def clip(text=None, html=None):
 
 __all__ = [
     "W", "H", "screen", "frames", "pixel", "hexat", "rgb", "near", "mask", "find", "wait_until", "wait_color", "wait_change", "front",
-    "follow", "move", "down", "up", "click", "drag", "scroll", "key", "write", "clip", "time", "np",
+    "follow", "settle", "patient", "move", "down", "up", "click", "drag", "scroll", "key", "write", "clip", "time", "np",
 ]

@@ -83,6 +83,9 @@ public final class ScreenFeedMemory {
     }
 }
 
+/// Wakes whoever waits for a picture (`script_lib/calm.py`), so that nobody has to look again and again.
+@_silgen_name("notify_post") private func postNotification(_ name: UnsafePointer<CChar>) -> UInt32
+
 /// A live picture of the main display for scripts, only while they need it: up to 60 pictures a second, each with
 /// the time it was on the screen. The app captures because macOS lets a script's own capture hang.
 public final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
@@ -181,6 +184,7 @@ public final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate, @unch
         }
         memory.publish(from, bytesPerRow: CVPixelBufferGetBytesPerRow(pixels), time: time)
         memory.setState(1)
+        _ = postNotification("ai.miniskydive.feed" + name)
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {

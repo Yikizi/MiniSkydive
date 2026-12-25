@@ -25,6 +25,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, AsyncIterator
 
+from .screen_diff import Canvas
 from ..config import LLMConfig
 from .client import LLMCallResult, UnifiedDualModeLLM
 
@@ -37,6 +38,7 @@ LOOK = {"codex": "gpt-6-luna", "claude_code": "claude-haiku-5-5", "antigravity":
 BINARIES = {"codex": "codex", "claude_code": "claude", "antigravity": "agy"}
 SIGN_IN = {"codex": "codex login", "claude_code": "claude auth login", "antigravity": "agy login"}
 ROTATE_TOKENS = {"fast": 45_000, "smart": 120_000, "look": 9_000}
+FULL_SCREEN_EVERY = {"fast": 5, "smart": 12, "look": 1}  # in between only what changed (screen_diff.py)
 CARRY_CHARS = 24_000
 CARRY_IMAGES = 2
 TURN_TIMEOUT_S = 90.0
@@ -353,6 +355,7 @@ class Lane:
         self.child: Child | None = None
         self.seen = Seen()
         self.system = ""
+        self.canvas: Canvas | None = Canvas(FULL_SCREEN_EVERY[name])
         self.tokens = 0
         self.cached = 0
         self.output = 0
@@ -384,6 +387,8 @@ class Lane:
         folder, self._dir = self._dir, None
         self._busy = False
         self.seen = Seen()
+        if self.canvas:
+            self.canvas.reset()
         self.tokens = 0
         if child:
             await child.close()
@@ -486,7 +491,12 @@ class CodexLane(Lane):
     async def begin(self, parts: list[tuple[str, list[str]]]) -> None:
         items: list[dict[str, Any]] = []
         for text, images in parts:
-            items += [{"type": "image", "url": u} for u in images]
+            for url in images:
+                for label, picture in self.canvas.pieces(url) if self.canvas else [("", url)]:
+                    if label:
+                        items.append({"type": "text", "text": label, "text_elements": []})
+                    if picture:
+                        items.append({"type": "image", "url": picture})
             items.append({"type": "text", "text": text, "text_elements": []})
         params: dict[str, Any] = {"threadId": self.thread, "input": items, "effort": self.effort}
         if self.priority:
@@ -700,6 +710,8 @@ class AgentAwareLLM(UnifiedDualModeLLM):
         if lane is None:
             lane = self._lanes[name] = LANES[provider](provider, name, model, effort)
         lane.priority = name != "smart" or self.cfg.agent_smart_priority
+        if not self.cfg.agent_screen_diffs:
+            lane.canvas = None
         return lane
 
     def _usage(self, lane: Lane) -> dict[str, Any]:

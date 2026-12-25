@@ -68,6 +68,7 @@ class LLMConfig:
     agent_look_model: str = ""  # answers the yes/no questions of duties
     agent_fast_effort: str = "low"
     agent_smart_effort: str = "medium"
+    agent_screen_diffs: bool = True  # Codex: after the first screenshot send only what changed
     agent_smart_priority: bool = False
     fallback_base_url: str = ""
     fallback_model: str = ""

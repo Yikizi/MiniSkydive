@@ -18,6 +18,8 @@ from typing import Awaitable, Callable
 
 from PIL import Image
 
+from ..script_lib import calm
+
 MAGIC = 0x4B534D46
 HEADER = 4096
 SLOTS = 24  # 0.4 s at 60 pictures a second, so that a busy script misses nothing
@@ -35,6 +37,8 @@ class ScreenFeed:
         self._emit, self._busy = emit, busy
         self.name = ""
         self._size = (0, 0)
+        self._ring: calm.Pictures | None = None
+        self._act: tuple[float, str, tuple[int, int] | None] | None = None
         self._mem: mmap.mmap | None = None
         self._watcher: asyncio.Task[None] | None = None
 
@@ -47,25 +51,50 @@ class ScreenFeed:
     def published(self) -> int:
         return struct.unpack_from("<Q", self._mem, 24)[0] if self._mem else 0
 
-    def _newest(self) -> tuple[int, float]:
-        """Number of the newest picture and when it was on the screen."""
-        n = self.published
-        return n, struct.unpack_from("<d", self._mem, 64 + 16 * ((n - 1) % SLOTS) + 8)[0] if n and self._mem else 0.0
+    @property
+    def live(self) -> bool:
+        return self.state == 1 and self._mem is not None and time.time() - struct.unpack_from("<d", self._mem, 32)[0] < 1
+
+    def acted(self, verb: str, pointer: tuple[int, int] | None = None) -> None:
+        """Something was just done to the screen; `settled` then waits for what comes of it."""
+        self._act = (time.time(), verb, pointer)
+
+    async def _settle(self) -> None:
+        act, self._act = self._act, None
+        if self._ring is None:
+            self._ring = calm.Pictures(self._mem, *self._size, SLOTS, self.name)
+        ring, how = self._ring, {"react": 0.05, "most": 0.15}  # after a script: it has waited itself, so only not mid-change
+        if act is not None and time.time() - act[0] < 5:
+            typing = act[1] in ("type", "press", "hotkey", "key")
+            how = {"pointer": act[2], "typing": typing, "react": 0.8 if act[1].startswith("open") else 0.3, "most": 2.0}
+        r = await asyncio.to_thread(calm.settle, ring, act[0] if act else time.time(), **how)
+        if act is not None:
+            print(f"[SETTLE] {act[1]}: {r.why} after {(r.at - act[0]) * 1000:.0f} ms", flush=True)
+
+    def finished(self, verb: str) -> None:
+        """Long input (typing, a drag) is over: what matters is what the screen does from its end on."""
+        if self._act and self._act[1] == verb and not verb.startswith("open") and time.time() - self._act[0] > 0.15:
+            self._act = (time.time() - 0.03, *self._act[1:])
+
+    async def opened(self) -> None:
+        """If the last thing done was opening an app or a page: wait until it is there."""
+        if self.live and self._act and self._act[1].startswith("open"):
+            await self._settle()
 
     async def settled(self, quality: int) -> tuple[bytes, int, int] | None:
-        """The screen as a JPEG once it has been still for a moment, 0.15 s from now at the latest. Taking a screenshot
-        needs longer than that. None if there is no live picture."""
-        t0 = time.time()
-        while self.state == 1 and self._mem is not None and time.time() - struct.unpack_from("<d", self._mem, 32)[0] < 1:
-            n, shown = self._newest()
-            now = time.time()
-            if n and now - t0 > 0.05 and (now - shown > 0.04 or now - t0 > 0.15):
-                w, h = self._size
-                at = HEADER + ((n - 1) % SLOTS) * w * h * 4
-                pixels = self._mem[at : at + w * h * 4]
-                if self.published - n < SLOTS - 1:
-                    return await asyncio.to_thread(_jpeg, pixels, w, h, quality), w, h
-            await asyncio.sleep(0.005)
+        """The screen as a JPEG once the last input has had its result, or the screen is still. None without a live picture."""
+        if not self.live:
+            return None
+        await self._settle()
+        w, h = self._size
+        for _ in range(3):
+            n = self.published
+            if not self._mem or not n:
+                return None
+            at = HEADER + ((n - 1) % SLOTS) * w * h * 4
+            pixels = self._mem[at : at + w * h * 4]
+            if self.published - n < SLOTS - 1:
+                return await asyncio.to_thread(_jpeg, pixels, w, h, quality), w, h
         return None
 
     async def start(self, width: int, height: int) -> str:
@@ -120,7 +149,12 @@ class ScreenFeed:
         mem, self._mem = self._mem, None
         if mem is not None:
             print(f"[FEED] stopped after {struct.unpack_from('<Q', mem, 24)[0]} pictures", flush=True)
-            mem.close()
+            ring, self._ring = self._ring, None
+            if ring is not None:
+                ring.signal.close()
+                del ring
+            with suppress(BufferError):  # someone is still waiting on it; it goes with them
+                mem.close()
         if name:
             import _posixshmem
 

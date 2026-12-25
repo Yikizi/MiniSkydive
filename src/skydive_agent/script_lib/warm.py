@@ -13,6 +13,7 @@ import threading
 import traceback
 import types
 
+import calm
 import hands
 
 used = threading.Event()
@@ -101,6 +102,7 @@ os.environ.update(env)
 sys.path += [p for p in env.get("PYTHONPATH", "").split(":") if p and p not in sys.path]
 if env.get("PYTHONUNBUFFERED"):
     sys.stdout.reconfigure(write_through=True)
+importlib.reload(calm)
 importlib.reload(hands)  # the app in front now, the picture size and the live picture of this script
 code = run(args)
 try:

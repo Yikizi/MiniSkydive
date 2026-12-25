@@ -1205,6 +1205,14 @@ class SkyDiveRuntime:
         await self._emit("assistant.reply", step=step, text=text)
         self.history.log_actions(step, cmd.raw, [res])
 
+    async def _note_input(self, cmd: ActionCommand) -> None:
+        """So that the next screenshot waits for what this does, not for a fixed time."""
+        if self.tools.feed is None or cmd.verb in ("say", "done", "noop", "escalate", "wait", *_OVERLAY_VERBS):
+            return
+        await self.tools.feed.opened()
+        x, y = (cmd.args.get("x2", cmd.args.get("x")), cmd.args.get("y2", cmd.args.get("y")))
+        self.tools.feed.acted(cmd.verb, (int(x), int(y)) if x is not None and y is not None and cmd.verb != "scroll" else None)
+
     def _count_try(self, goal: OpenGoal, what: str) -> None:
         """The third time the same thing is tried, looking at what happened beats another guess."""
         goal.tries[what] = goal.tries.get(what, 0) + 1
@@ -1294,6 +1302,8 @@ class SkyDiveRuntime:
                     )
 
         if not proactive_watch and not early_partial:
+            if self.tools.feed is not None and self._latest_frame is not None and not self.cfg.agent.dry_run:
+                self._feed_start = asyncio.create_task(self.tools.feed.start(self._latest_frame.width, self._latest_frame.height))
             self._tasks_processed += 1
             self._user_request_count += 1
             await self._emit("task.started", goal=goal, source=source)
@@ -1666,7 +1676,10 @@ class SkyDiveRuntime:
                                 elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
                             )
                         else:
+                            await self._note_input(cmd)
                             res = await self.executor.execute(cmd, self._latest_frame)
+                            if self.tools.feed is not None:
+                                self.tools.feed.finished(cmd.verb)
                         step_results.append(res)
                         await self._emit("action.result", step=step, **res.to_dict())
                         if cmd.verb == "say" and str(cmd.args.get("text", "")).strip():
@@ -1788,7 +1801,8 @@ class SkyDiveRuntime:
                 if had_gui_action:
                     any_gui_executed_in_task = True
                 if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
-                    await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+                    if self.tools.feed is None or not self.tools.feed.live:  # with a live picture the screenshot waits for the result itself
+                        await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
 
                 if acted_any:
                     await self._run_due_duties()  # before the screenshot, so Terra sees what it did
@@ -1835,7 +1849,7 @@ class SkyDiveRuntime:
                     # The user spoke while a goal was open, and Terra has said what the words mean for that goal.
                     mark = _GOAL_MARK.search(raw_action_text)
                     meaning = mark.group(1).lower() if mark else ("keep" if carry.status == "interrupted" else "new")
-                    if source == "reminder":
+                    if source in ("reminder", "codeword"):
                         meaning = "keep"  # nobody has changed the goal
                     script, was_interrupted = carry.script, carry.status == "interrupted"
                     print(f"[GOAL] {meaning}: {carry.text[:80]!r}", flush=True)

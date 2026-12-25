@@ -26,6 +26,7 @@ import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from ..audio.clap import ClapDetector
 from ..actions.esc_monitor import GlobalEscMonitor
 from ..actions.executor import (
     ActionExecutor,
@@ -577,6 +578,7 @@ class SkydiveAppSession:
         self._early_dispatch_tasks: set[asyncio.Task[Any]] = set()
         self._partial_asr_task: asyncio.Task[Any] | None = None
         self._last_partial_text: str = ""
+        self._claps = ClapDetector()
         self._cues_heard: dict[str, int] = {}  # codewords this utterance has already set off
         self._early_acted_count: int = 0
         self._early_attempt_count: int = 0
@@ -641,7 +643,7 @@ class SkydiveAppSession:
         )
         self.runtime.on_event(self._on_runtime_event)
         tools = self.runtime.tools
-        tools.feed = ScreenFeed(self.emit, busy=lambda: any(s.hands or s.reflex for s in tools.runner.running()))
+        tools.feed = ScreenFeed(self.emit, busy=lambda: self.runtime._state == "running" or any(s.hands or s.reflex for s in tools.runner.running()))
         self._feed_task: asyncio.Task[str] | None = None
         self._restore_task: asyncio.Task[None] | None = None
 
@@ -925,7 +927,7 @@ class SkydiveAppSession:
         try:
             if ev.type == "task.started":
                 self._step_fast_said = False
-                if ev.data.get("source") in ("screen_watch", "reminder"):
+                if ev.data.get("source") in ("screen_watch", "reminder", "codeword"):
                     self._task_serial += 1
                     tid = str(self._task_serial)
                     self._active_task_id = tid
@@ -1256,6 +1258,10 @@ class SkydiveAppSession:
                     if db > -90.0:
                         self._audio_logged_nonzero = True
                         print(f"[AUDIO] Live mic stream active (rms={db:.1f} dBFS)", flush=True)
+                if self.runtime.cues.sounds:
+                    for heard in self._claps.feed(pcm16k):
+                        print(f"[CLAP] {heard}", flush=True)
+                        self.runtime.cues.sound(heard)
                 for ev in self.runtime.vad.feed(pcm16k):
                     if ev.kind == "speech_start":
                         self._utterance_gen += 1

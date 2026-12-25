@@ -79,3 +79,66 @@ def test_recognition_goes_on_in_the_pause():
             vad.feed(loud[i : i + 960])
         after = [e.kind for _ in range(15) for e in vad.feed(bytes(960))]
         assert after.count("speech_partial") >= least and (pause or not after.count("speech_partial"))
+
+
+def test_a_codeword_can_hand_over_a_goal(tmp_path):
+    async def go():
+        rt, did = make(tmp_path, Models([], []))
+        asked = []
+
+        async def submit(text, *, source, wait):
+            asked.append((text, source))
+
+        rt.submit_text = submit
+        assert "at once" not in await give(rt, 'set_codeword next heard="bazinga": goal: move the game on to its next level')
+        rt.cues.hear("Bazinga!", {})
+        await until(lambda: asked)
+        assert asked == [('[codeword "bazinga"] move the game on to its next level', "codeword")]
+        await give(rt, 'set_codeword next heard="bazinga": run_bash exit 3 else goal: move on')
+        rt.cues.hear("bazinga", {})
+        await until(lambda: len(asked) == 2)
+        assert "move on" in asked[1][0] and "failed just now" in asked[1][0]
+        await give(rt, 'set_codeword next heard="bazinga": run_bash echo fine else goal: move on')
+        rt.cues.hear("bazinga", {})
+        await asyncio.sleep(1)
+        assert len(asked) == 2  # the quick way worked
+
+        assert "only sounds" in await give(rt, 'set_codeword c heard="[whistle]": hotkey cmd+3')
+        assert not rt.cues.sounds
+        await give(rt, 'set_codeword c heard="[clap clap]": hotkey cmd+3')
+        assert rt.cues.sounds and not rt.cues.hear("clap", {})
+        rt.cues.sound("clap")
+        rt.cues.sound("double clap")
+        await until(lambda: did)
+        assert did == ["hotkey cmd+3"]
+        await rt.aclose()
+
+    asyncio.run(go())
+
+
+def test_claps():
+    import numpy as np
+
+    from skydive_agent.audio.clap import ClapDetector
+
+    rng = np.random.default_rng(1)
+
+    def hear(*sounds, seconds=2.0):
+        x = rng.normal(0, 0.002, int(16000 * seconds))
+        for at, s in sounds:
+            x[int(at * 16000) :][: len(s)] += s
+        pcm, d, out = (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes(), ClapDetector(), []
+        for i in range(0, len(pcm), 682):
+            out += d.feed(pcm[i : i + 682])
+        return out
+
+    t = np.arange(4800) / 16000
+    clap = rng.normal(0, 0.3, 4800) * np.exp(-t / 0.012)
+    echo = clap + rng.normal(0, 0.03, 4800) * np.exp(-t / 0.08)  # a room
+    assert hear((0.5, clap)) == ["clap"] and hear((0.5, echo)) == ["clap"]
+    assert hear((0.5, echo), (0.85, echo)) == ["clap", "double clap"]
+    assert hear((0.5, echo), (1.5, echo)) == ["clap", "clap"]
+    thump = 0.4 * np.sin(2 * np.pi * 90 * t) * np.exp(-t / 0.03)
+    noise = rng.normal(0, 0.2, 4800)  # starts sharply, but stays
+    voice = 0.2 * np.sign(np.sin(2 * np.pi * 140 * t)) * np.minimum(1, t / 0.03)
+    assert hear((0.5, thump)) == [] and hear((0.5, noise)) == [] and hear((0.5, voice), (0.8, voice)) == []
