@@ -1,3 +1,5 @@
 #!/bin/sh
 # `$PY` in the planner's scripts. The library stays importable when a script sets a PYTHONPATH of its own.
-PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$HANDS_LIB" exec "$HANDS_PYTHON" "$@"
+export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$HANDS_LIB"
+[ -S "$HANDS_SPARE" ] && exec "$HANDS_PYTHON" -I -S "$HANDS_LIB/handover.py" "$@"
+exec "$HANDS_PYTHON" "$@"

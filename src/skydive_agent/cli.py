@@ -135,7 +135,8 @@ def main(argv: list[str] | None = None) -> None:
                 flush=True,
             )
         print(f"[MiniSkydive] Starting HTTP/WS server on http://{cfg.server.host}:{cfg.server.port} ...", flush=True)
-        uvicorn.run(app, host=cfg.server.host, port=cfg.server.port)
+        # Pictures and sound come from this computer: compressing them again only costs time.
+        uvicorn.run(app, host=cfg.server.host, port=cfg.server.port, ws_per_message_deflate=False)
         return
 
     if args.cmd == "asr-serve":

@@ -137,3 +137,30 @@ def test_the_memory_is_shared_by_scripts_and_goes_away(monkeypatch):
             _posixshmem.shm_open(name, os.O_RDONLY, mode=0)
 
     asyncio.run(go())
+
+
+def test_a_screenshot_from_the_live_picture():
+    async def go():
+        import io
+
+        from PIL import Image
+
+        app = App(still_after=30)
+        feed = ScreenFeed(app.emit, busy=lambda: True)
+        assert await feed.settled(80) is None  # not running
+        await feed.start(W, H)
+        while feed.state != 1:
+            await asyncio.sleep(0.01)
+        t0 = time.time()
+        jpeg, w, h = await feed.settled(90)  # it keeps changing: not later than 0.15 s, plus the encoding
+        assert 0.05 < time.time() - t0 < 0.35 and (w, h) == (W, H)
+        r, g, b = Image.open(io.BytesIO(jpeg)).getpixel((300, 200))
+        assert abs(r - 9) < 6 and abs(g - 7) < 6 and 0 < b < 40
+        while feed.published < 30:
+            await asyncio.sleep(0.01)
+        jpeg, *_ = await feed.settled(90)
+        assert abs(Image.open(io.BytesIO(jpeg)).getpixel((300, 200))[2] - 30) < 6  # the last one
+        await feed.stop()
+        assert await feed.settled(80) is None
+
+    asyncio.run(go())

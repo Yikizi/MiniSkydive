@@ -6,6 +6,7 @@ The backend creates shared memory, the Mac app fills it (`ScreenFeed.swift`, whi
 from __future__ import annotations
 
 import asyncio
+import io
 import mmap
 import os
 import struct
@@ -15,10 +16,18 @@ import uuid
 from contextlib import suppress
 from typing import Awaitable, Callable
 
+from PIL import Image
+
 MAGIC = 0x4B534D46
 HEADER = 4096
 SLOTS = 24  # 0.4 s at 60 pictures a second, so that a busy script misses nothing
 KEEP_S = 30.0  # the next script is usually seconds away
+
+
+def _jpeg(pixels: bytes, width: int, height: int, quality: int) -> bytes:
+    out = io.BytesIO()
+    Image.frombuffer("RGB", (width, height), pixels, "raw", "BGRX", 0, 1).save(out, "JPEG", quality=quality)
+    return out.getvalue()
 
 
 class ScreenFeed:
@@ -37,6 +46,27 @@ class ScreenFeed:
     @property
     def published(self) -> int:
         return struct.unpack_from("<Q", self._mem, 24)[0] if self._mem else 0
+
+    def _newest(self) -> tuple[int, float]:
+        """Number of the newest picture and when it was on the screen."""
+        n = self.published
+        return n, struct.unpack_from("<d", self._mem, 64 + 16 * ((n - 1) % SLOTS) + 8)[0] if n and self._mem else 0.0
+
+    async def settled(self, quality: int) -> tuple[bytes, int, int] | None:
+        """The screen as a JPEG once it has been still for a moment, 0.15 s from now at the latest. Taking a screenshot
+        needs longer than that. None if there is no live picture."""
+        t0 = time.time()
+        while self.state == 1 and self._mem is not None and time.time() - struct.unpack_from("<d", self._mem, 32)[0] < 1:
+            n, shown = self._newest()
+            now = time.time()
+            if n and now - t0 > 0.05 and (now - shown > 0.04 or now - t0 > 0.15):
+                w, h = self._size
+                at = HEADER + ((n - 1) % SLOTS) * w * h * 4
+                pixels = self._mem[at : at + w * h * 4]
+                if self.published - n < SLOTS - 1:
+                    return await asyncio.to_thread(_jpeg, pixels, w, h, quality), w, h
+            await asyncio.sleep(0.005)
+        return None
 
     async def start(self, width: int, height: int) -> str:
         """The name of the shared memory for `HANDS_FEED`; "" if there is none. Does not wait for the first picture."""

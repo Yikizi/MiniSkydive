@@ -28,6 +28,7 @@ from .bash_tool import (
     parse_bash_directive,
 )
 from .screen_feed import ScreenFeed
+from .warm_python import Spare, WarmPython
 
 MAX_OUTPUT_BYTES = 64_000
 KILL_GRACE_S = 0.4
@@ -46,6 +47,7 @@ class Script:
     skill: str = ""
     hands: bool = False  # it moves the mouse or types
     reflex: str = ""  # what it waits for and does, if it is a reflex
+    spare: Spare | None = None  # the loaded Python it was given
     started: float = field(default_factory=time.perf_counter)
     proc: Any = None
     out: bytearray = field(default_factory=bytearray)
@@ -102,6 +104,7 @@ class ScriptRunner:
     def __init__(self) -> None:
         self._scripts: list[Script] = []
         self._count = 0
+        self.warm: WarmPython | None = None  # a Python that is already loaded, for scripts that use $PY
         self._leftover: set[int] = set()  # groups whose shell ended while a child it started did not
 
     async def start(
@@ -117,9 +120,14 @@ class ScriptRunner:
         skill: str = "",
         hands: bool = False,
         reflex: str = "",
+        uses_py: bool = False,
     ) -> Script:
         self._count += 1
         script = Script(name or f"script-{self._count}", command, keep, background, limit_s, skill, hands, reflex)
+        if self.warm is not None and env and uses_py:
+            script.spare = self.warm.take(env)
+            if script.spare is not None:
+                env = {**env, "HANDS_SPARE": script.spare.path}
         group = {} if sys.platform == "win32" else {"start_new_session": True}
         script.proc = await asyncio.create_subprocess_shell(
             command,
@@ -154,11 +162,20 @@ class ScriptRunner:
             script.elapsed_ms = (time.perf_counter() - script.started) * 1000.0
             if sys.platform != "win32" and _signal_group(proc.pid, 0):
                 self._leftover.add(proc.pid)
+            if (spare := script.spare) is not None:
+                if spare.untouched and self.warm is not None:
+                    script.spare = None
+                    self.warm.give_back(spare)
+                else:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(spare.proc.wait(), timeout=0.3)
+                    if _signal_group(spare.proc.pid, 0):
+                        self._leftover.add(spare.proc.pid)  # something the script started and left running
             script.finished.set()
 
     async def _kill(self, script: Script) -> None:
         pid = script.proc.pid
-        _signal_group(pid, signal.SIGTERM)
+        _signal_group(pid, signal.SIGTERM)  # a Python from `warm` ends with it by itself
         deadline = time.perf_counter() + KILL_GRACE_S
         while time.perf_counter() < deadline:
             await asyncio.sleep(0.02)
@@ -192,7 +209,10 @@ class ScriptRunner:
 
     async def stop_all(self) -> list[str]:
         await self.stop_task()
-        return await self.stop(list(self._scripts))
+        names = await self.stop(list(self._scripts))
+        if self.warm is not None:
+            await self.warm.close()
+        return names
 
     def find(self, name: str) -> Script | None:
         return next((s for s in reversed(self._scripts) if s.name == name), None)
@@ -428,6 +448,13 @@ class ScriptTools:
         news, self.notices = self.notices, []
         return "".join(f"{n}\n" for n in news) + self.runner.describe() + self.skills.describe()
 
+    def warm_up(self) -> None:
+        """Have a Python loaded before the first script asks for it."""
+        env = self._env()
+        if sys.platform == "darwin" and "HANDS_LIB" in env:
+            self.runner.warm = self.runner.warm or WarmPython()
+            self.runner.warm.prepare(env)
+
     def _env(self) -> dict[str, str]:
         """`$PY` with `hands` importable, in the coordinates of the screenshots."""
         lib = str(Path(__file__).resolve().parent.parent / "script_lib")
@@ -496,10 +523,10 @@ class ScriptTools:
         env = self._env()
         if self.feed and (feed := await self.feed.start(*self.screen)):
             env["HANDS_FEED"] = feed
-        command = f"exec {shlex.quote(sys.executable)} {shlex.quote(env['PYTHONPATH'] + '/reflex.py')} {shlex.quote(json.dumps(spec))}"
+        command = f"exec {shlex.quote(env['PY'])} {shlex.quote(env['PYTHONPATH'] + '/reflex.py')} {shlex.quote(json.dumps(spec))}"
         what = f"when ({m[2]},{m[3]}) {'is no longer' if spec['gone'] else 'is'} {m[5]}: {m[7].strip()[:80]}"
         script = await self.runner.start(
-            command, cwd=self.cwd, name=name, keep=True, background=True, limit_s=REFLEX_LIMIT_S, env=env, reflex=what,
+            command, cwd=self.cwd, name=name, keep=True, background=True, limit_s=REFLEX_LIMIT_S, env=env, reflex=what, uses_py=True,
         )
         with suppress(TimeoutError):  # one that breaks at once should say so now
             await asyncio.wait_for(script.finished.wait(), timeout=0.6)
@@ -529,6 +556,7 @@ class ScriptTools:
         script = await self.runner.start(
             command, cwd=self.cwd, name=call.name, keep=call.keep, background=call.background,
             limit_s=call.limit_s, env=env, skill=skill_name, hands=call.hands or uses_hands,
+            uses_py="$PY" in checked or "${PY}" in checked,
         )
         if not call.background:
             return script

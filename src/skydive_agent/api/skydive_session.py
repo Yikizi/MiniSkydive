@@ -746,6 +746,14 @@ class SkydiveAppSession:
         im.save(buf, format="JPEG", quality=60)
         return ScreenFrame(jpeg_bytes=buf.getvalue(), width=896, height=560, seq=seq)
 
+    def _on_main_display(self) -> bool:
+        """The live picture is of the main display; screenshots follow the mouse."""
+        if sys.platform != "darwin":
+            return False
+        import Quartz
+
+        return self.display_id == Quartz.CGMainDisplayID()
+
     async def _capture_fresh_frame(self, seq: int) -> ScreenFrame | None:
         """Request a pull-based fresh screenshot from the App or connected Android phone."""
         if self.runtime.cfg.agent.dry_run:
@@ -782,6 +790,12 @@ class SkydiveAppSession:
                 return None
         if "fresh_frame" not in self.client_capabilities:
             return None
+        if (feed := self.runtime.tools.feed) is not None and self._on_main_display():
+            if got := await feed.settled(self.runtime.cfg.agent.jpeg_quality):
+                jpeg, w, h = got
+                ms = round((time.perf_counter() - t_cf0) * 1000.0, 1)
+                await self.emit("frame.confirmed", request_id="feed", seq=seq, ok=True, confirm_frame_ms=ms)
+                return ScreenFrame(jpeg_bytes=jpeg, width=w, height=h, seq=seq)
         loop = asyncio.get_running_loop()
         req_id = "fr_" + uuid.uuid4().hex[:16]
         fut: asyncio.Future[ScreenFrame | None] = loop.create_future()
@@ -1659,6 +1673,8 @@ class SkydiveAppSession:
                 print("[ESC] Global physical Esc monitor active (Esc=stop task, Esc×2=pause 24/7)", flush=True)
             self._local_watch_task = asyncio.create_task(self._local_screen_watch_loop())
         self._restore_task = asyncio.create_task(self._restore_upkeep())
+        if self.runtime.cfg.agent.allow_slow_bash and not self.runtime.cfg.agent.dry_run:
+            self.runtime.tools.warm_up()
         try:
             while True:
                 msg = await self.ws.receive()
