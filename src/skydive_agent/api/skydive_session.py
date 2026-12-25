@@ -640,7 +640,7 @@ class SkydiveAppSession:
         )
         self.runtime.on_event(self._on_runtime_event)
         tools = self.runtime.tools
-        tools.feed = ScreenFeed(self.emit, busy=lambda: any(s.hands for s in tools.runner.running()))
+        tools.feed = ScreenFeed(self.emit, busy=lambda: any(s.hands or s.reflex for s in tools.runner.running()))
         self._feed_task: asyncio.Task[str] | None = None
 
     def _now(self) -> float:

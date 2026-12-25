@@ -648,7 +648,7 @@ class SkyDiveRuntime:
         self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
         if not interrupted:
             self._open_goal = None
-            await self.tools.runner.stop_task()
+            await self.tools.runner.stop_task(reflexes=True)
         self._drop_queued_partial()
         task = self._active_task
         if task is not None and not task.done():
@@ -704,7 +704,7 @@ class SkyDiveRuntime:
         ):
             carry = None
         if carry is None:
-            await self.tools.runner.stop_task()
+            await self.tools.runner.stop_task(reflexes=True)
             self._open_goal = OpenGoal(goal)
         self._current_goal = goal
         self._state = "running"
@@ -1014,7 +1014,7 @@ class SkyDiveRuntime:
                 return
             if self._hands_free.is_set():
                 await self._run_due_duties()
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.1)
 
     async def _run_due_duties(self) -> None:
         goal = self._open_goal
@@ -1735,7 +1735,7 @@ class SkyDiveRuntime:
                             all_steps.append(_step_record())
                             continue
                     else:
-                        await self.tools.runner.stop_task()
+                        await self.tools.runner.stop_task(reflexes=True)
                         if meaning == "stop":
                             tracked = self._open_goal = None
                             if not had_gui_action and not fast_escalated:
@@ -2214,7 +2214,7 @@ class SkyDiveRuntime:
                 if final_status == "max_steps":
                     await self._say(step, f"I've paused after {step} steps and it isn't finished yet. Say go on and I'll continue.")
             if acted_any and final_status != "stopped" and (self._open_goal is None or self._open_goal is tracked):
-                await self.tools.runner.stop_task()  # kept scripts go on
+                await self.tools.runner.stop_task(reflexes=self._open_goal is None)  # kept scripts go on
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":

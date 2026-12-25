@@ -31,6 +31,7 @@ from .screen_feed import ScreenFeed
 
 MAX_OUTPUT_BYTES = 64_000
 KILL_GRACE_S = 0.4
+REFLEX_LIMIT_S = 900.0
 _NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 
 
@@ -44,6 +45,7 @@ class Script:
     limit_s: float | None = None
     skill: str = ""
     hands: bool = False  # it moves the mouse or types
+    reflex: str = ""  # what it waits for and does, if it is a reflex
     started: float = field(default_factory=time.perf_counter)
     proc: Any = None
     out: bytearray = field(default_factory=bytearray)
@@ -114,9 +116,10 @@ class ScriptRunner:
         env: dict[str, str] | None = None,
         skill: str = "",
         hands: bool = False,
+        reflex: str = "",
     ) -> Script:
         self._count += 1
-        script = Script(name or f"script-{self._count}", command, keep, background, limit_s, skill, hands)
+        script = Script(name or f"script-{self._count}", command, keep, background, limit_s, skill, hands, reflex)
         group = {} if sys.platform == "win32" else {"start_new_session": True}
         script.proc = await asyncio.create_subprocess_shell(
             command,
@@ -179,12 +182,13 @@ class ScriptRunner:
                 await asyncio.wait_for(s.finished.wait(), timeout=1.0)
         return [s.name for s in live]
 
-    async def stop_task(self) -> list[str]:
-        """End everything the current task started, except scripts that were explicitly kept."""
+    async def stop_task(self, *, reflexes: bool = False) -> list[str]:
+        """End everything the current task started, except scripts that were explicitly kept. Reflexes also stay while
+        the task only waits; they end with it."""
         for pid in self._leftover:
             _signal_group(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         self._leftover.clear()
-        return await self.stop([s for s in self._scripts if not s.keep])
+        return await self.stop([s for s in self._scripts if (reflexes if s.reflex else not s.keep)])
 
     async def stop_all(self) -> list[str]:
         await self.stop_task()
@@ -202,7 +206,11 @@ class ScriptRunner:
         for s in self._scripts:
             if not s.background:
                 continue
-            if s.running:
+            if s.running and s.reflex:
+                fired = decode_process_output(bytes(s.out)).strip().splitlines()
+                done = f"fired {len(fired)} times, last: {fired[-1]}" if fired else "has not fired yet"
+                lines.append(f"- {s.name}: reflex, {s.reflex}; {done}")
+            elif s.running:
                 kind = "kept running until stopped" if s.keep else "ends with this task"
                 busy = "; it is using the mouse and keyboard, so do not click or type until it ends" if s.hands else ""
                 lines.append(f"- {s.name}: running for {time.perf_counter() - s.started:.0f}s ({kind}{busy})")
@@ -318,7 +326,10 @@ _RUN = re.compile(r"^(run_bash|bash|run_skill)\[([^\]\n]*)\]\s+(.+)$", re.I | re
 _SKILL = re.compile(r"^run_skill\s+(.+)$", re.I | re.S)
 _SAVE = re.compile(r"^save_skill\s+([\w-]+)\s*:?\s*(.*)$", re.I | re.S)
 _DUTY = re.compile(r"^set_duty\s+([\w-]+)\s+every=(\d+(?:\.\d+)?)s?\s*:?\s*(.+)$", re.I | re.S)
-_ONE = re.compile(r"^(show_skill|stop_script|check_script|wait_script|drop_duty)\s+([\w-]+)\s*$", re.I)
+_REFLEX = re.compile(
+    r"^set_reflex\s+([\w-]+)\s+when=(\d+)\s*,\s*(\d+)\s+(is|not)=(#[0-9a-f]{6})\b((?:\s+(?:tol=\d+|once))*)\s*:\s*(.+)$", re.I | re.S
+)
+_ONE = re.compile(r"^(show_skill|stop_script|check_script|wait_script|drop_duty|drop_reflex)\s+([\w-]+)\s*$", re.I)
 
 
 def _options(text: str) -> dict[str, Any]:
@@ -355,8 +366,12 @@ def parse_tool_call(plan: str) -> ToolCall | None:
     if m := _SAVE.match(text):
         return ToolCall("save", body=m.group(2).strip().strip('"'), name=m.group(1).lower())
     if m := _DUTY.match(text):
-        return ToolCall("set_duty", body=m.group(3).strip(), name=m.group(1).lower(), every_s=max(2.0, float(m.group(2))))
+        return ToolCall("set_duty", body=m.group(3).strip(), name=m.group(1).lower(), every_s=max(0.3, float(m.group(2))))
+    if re.match(r"set_reflex\b", text, re.I):
+        return ToolCall("set_reflex", body=text)
     if m := _ONE.match(text):
+        if m.group(1).lower() == "drop_reflex":
+            return ToolCall("stop", name=m.group(2).lower())
         if m.group(1).lower() == "drop_duty":
             return ToolCall("drop_duty", name=m.group(2).lower())
         return ToolCall(m.group(1).lower().split("_")[0], name=m.group(2).lower())
@@ -368,7 +383,7 @@ def split_plan(plan: str) -> tuple[list[ToolCall], str]:
     lines = (plan or "").strip().splitlines()
     calls: list[ToolCall] = []
     while lines:
-        call = parse_tool_call(lines[0]) if re.match(r"\s*(save_skill|stop_script|set_duty|drop_duty)\b", lines[0], re.I) else None
+        call = parse_tool_call(lines[0]) if re.match(r"\s*(save_skill|stop_script|set_duty|drop_duty|set_reflex|drop_reflex)\b", lines[0], re.I) else None
         if call is None:
             break
         calls.append(call)
@@ -410,6 +425,8 @@ class ScriptTools:
         """Start the call. A foreground script comes back running; anything else comes back answered."""
         if call.kind in ("bash", "skill"):
             return await self._run(call)
+        if call.kind == "set_reflex":
+            return await self._reflex(call)
         if call.kind == "save":
             source = self._ok.get(call.name) or self._last_ok
             if not source:
@@ -437,6 +454,38 @@ class ScriptTools:
         res = script.result()
         state = "still running" if script.running else f"ended, exit_code={script.exit_code}"
         return self._say(call, f"{state}\n{(res.stdout + res.stderr)[-4000:]}")
+
+    async def _reflex(self, call: ToolCall) -> BashExecResult:
+        m = _REFLEX.match(call.body)
+        if m is None:
+            return self._say(call, "Reflex NOT set. Write: set_reflex NAME when=X,Y is=#rrggbb: click X Y", ok=False)
+        name, options, do = m.group(1).lower(), m.group(6).lower(), []
+        for part in re.split(r"\s*&&\s*", m.group(7).strip()):
+            if c := re.fullmatch(r"click\s+(\d+)\s+(\d+)", part, re.I):
+                do.append(["click", int(c[1]), int(c[2])])
+            elif c := re.fullmatch(r"(?:press|hotkey)\s+(\S+)", part, re.I):
+                do.append(["press", c[1].lower()])
+            else:
+                return self._say(call, f"Reflex {name} NOT set: only click X Y and press KEY, not {part[:60]!r}.", ok=False)
+        tol = re.search(r"tol=(\d+)", options)
+        spec = {"x": int(m[2]), "y": int(m[3]), "gone": m[4].lower() == "not", "color": m[5].lower(),
+                "tol": int(tol[1]) if tol else 40, "once": "once" in options, "do": do}
+        if (old := self.runner.find(name)) is not None and old.running:
+            await self.runner.stop([old])
+        env = self._env()
+        if self.feed and (feed := await self.feed.start(*self.screen)):
+            env["HANDS_FEED"] = feed
+        command = f"exec {shlex.quote(sys.executable)} {shlex.quote(env['PYTHONPATH'] + '/reflex.py')} {shlex.quote(json.dumps(spec))}"
+        what = f"when ({m[2]},{m[3]}) {'is no longer' if spec['gone'] else 'is'} {m[5]}: {m[7].strip()[:80]}"
+        script = await self.runner.start(
+            command, cwd=self.cwd, name=name, keep=True, background=True, limit_s=REFLEX_LIMIT_S, env=env, reflex=what,
+        )
+        with suppress(TimeoutError):  # one that breaks at once should say so now
+            await asyncio.wait_for(script.finished.wait(), timeout=0.6)
+        if not script.running and script.exit_code:
+            script.reported = True
+            return self._say(call, f"Reflex {name} NOT set: {script.result().stderr[-200:]}", ok=False)
+        return self._say(call, f"Reflex {name} is watching: {what}. It acts by itself, also while you wait.")
 
     async def _run(self, call: ToolCall) -> Script | BashExecResult:
         command, env, skill_name = normalize_bash_command(call.body), self._env(), ""
