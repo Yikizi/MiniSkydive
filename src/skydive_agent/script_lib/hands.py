@@ -10,8 +10,12 @@ Clicks and keys stop the script when another app comes to the front; call follow
 """
 from __future__ import annotations
 
+import math
 import os
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 import numpy as np
@@ -35,11 +39,56 @@ _KEYS = dict(zip("asdfhgzxcv", range(10))) | dict(zip("bqweryt123465=97-80]ou[ip
 
 
 # ---------------------------------------------------------------- seeing
+def _grab_direct(rect):
+    return Q.CGWindowListCreateImage(rect, Q.kCGWindowListOptionOnScreenOnly, Q.kCGNullWindowID, Q.kCGWindowImageDefault)
+
+
+def _grab_tool(rect):
+    """macOS's own screenshot tool: about 0.1 s a picture."""
+    fd, path = tempfile.mkstemp(suffix=".png")
+    os.close(fd)
+    try:
+        x, y = math.floor(rect.origin.x), math.floor(rect.origin.y)  # it takes whole points only
+        w = math.ceil(rect.origin.x + rect.size.width) - x
+        h = math.ceil(rect.origin.y + rect.size.height) - y
+        subprocess.run(["/usr/sbin/screencapture", "-x", f"-R{x},{y},{w},{h}", path], check=True, timeout=5, capture_output=True)
+        src = Q.CGImageSourceCreateWithURL(Q.CFURLCreateWithFileSystemPath(None, path, Q.kCFURLPOSIXPathStyle, False), None)
+        img = Q.CGImageSourceCreateImageAtIndex(src, 0, {Q.kCGImageSourceShouldCacheImmediately: True}) if src else None
+        if img is None:
+            return None
+        k = Q.CGImageGetWidth(img) / w  # pixels per point
+        return Q.CGImageCreateWithImageInRect(
+            img, Q.CGRectMake((rect.origin.x - x) * k, (rect.origin.y - y) * k, rect.size.width * k, rect.size.height * k))
+    except (subprocess.SubprocessError, OSError):
+        return None
+    finally:
+        os.unlink(path)
+
+
+_grab = None  # the way that works in this process
+
+
+def _choose(rect):
+    """The direct call takes a few ms, but in some processes macOS lets it hang for 5 s and gives nothing. Try it once,
+    with a short limit, and keep what works."""
+    global _grab
+    got = []
+    t = threading.Thread(target=lambda: got.append(_grab_direct(rect)), daemon=True)
+    t.start()
+    t.join(0.4)
+    if got and got[0] is not None:
+        _grab = _grab_direct
+        return got[0]
+    _grab = _grab_tool
+    return _grab_tool(rect)
+
+
 def screen(x=0, y=0, w=None, h=None) -> np.ndarray:
     """Pixels of a region as an array [row, column, rgb]. A small region is much faster than the whole screen."""
     x, y = max(0, int(x)), max(0, int(y))
     w, h = int(min(w or W, W - x)), int(min(h or H, H - y))
-    img = Q.CGDisplayCreateImageForRect(_display, Q.CGRectMake(x * _sx, y * _sy, w * _sx, h * _sy))
+    o = _bounds.origin
+    img = (_grab or _choose)(Q.CGRectMake(o.x + x * _sx, o.y + y * _sy, w * _sx, h * _sy))
     if img is None:
         sys.exit("hands: no picture of the screen (Screen Recording permission?)")
     buf = bytearray(w * h * 4)

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 if sys.platform != "darwin":
@@ -40,13 +42,15 @@ def display(monkeypatch):
         fill("#ffcc00", Q.CGContextFillEllipseInRect, x - 20, y - 20, 40, 40)
     image = Q.CGBitmapContextCreateImage(ctx)
 
-    def grab(_, rect):
+    def grab(rect):
         sx, sy = hands._sx / 2, hands._sy / 2
         return Q.CGImageCreateWithImageInRect(
             image, Q.CGRectMake(rect.origin.x / sx, rect.origin.y / sy, rect.size.width / sx, rect.size.height / sy)
         )
 
-    monkeypatch.setattr(hands.Q, "CGDisplayCreateImageForRect", grab)
+    monkeypatch.setattr(hands, "_grab", None)
+    monkeypatch.setattr(hands, "_grab_direct", grab)
+    return grab
 
 
 def test_colors_are_css_colors(display):
@@ -61,6 +65,27 @@ def test_find_gives_places_to_click(display):
     assert all(abs(a - x) <= 2 and abs(b - y) <= 2 for (a, b), (x, y) in zip(dots, ((100, 200), (400, 250), (900, 300))))
     inside = hands.find("#ffcc00", box=(300, 150, 300, 200), tol=20)
     assert [(abs(d["x"] - 400) <= 2, abs(d["y"] - 250) <= 2) for d in inside] == [(True, True)]
+
+
+def test_a_hanging_capture_falls_back_to_the_screenshot_tool(display, monkeypatch):
+    direct = hands.screen(380, 230, 41, 43)
+
+    def tool(argv, **_):  # what `screencapture -R x,y,w,h file` does: whole points in, a Retina picture out
+        x, y, w, h = (int(v) for v in argv[2][2:].split(","))
+        url = Q.CFURLCreateWithFileSystemPath(None, argv[3], Q.kCFURLPOSIXPathStyle, False)
+        dest = Q.CGImageDestinationCreateWithURL(url, "public.png", 1, None)
+        Q.CGImageDestinationAddImage(dest, display(Q.CGRectMake(x, y, w, h)), None)
+        assert Q.CGImageDestinationFinalize(dest)
+
+    monkeypatch.setattr(hands, "_grab", None)
+    monkeypatch.setattr(hands, "_grab_direct", lambda rect: time.sleep(3))
+    monkeypatch.setattr(hands.subprocess, "run", tool)
+    t0 = time.perf_counter()
+    first, second = hands.screen(380, 230, 41, 43), hands.screen(380, 230, 41, 43)
+    assert time.perf_counter() - t0 < 1.5  # it waits for the hanging call once, not every time
+    assert hands._grab is hands._grab_tool
+    assert np.abs(first.astype(int) - direct).mean() < 6 and (first == second).all()
+    assert hands.find("#ffcc00", (300, 150, 200, 200))[0]["x"] in range(398, 403)
 
 
 def test_wait_color(display):
