@@ -14,6 +14,7 @@ import time
 from typing import Callable
 
 SYNTHETIC_EVENT_TAG = 0x534B5944  # "SKYD"
+APP_EVENT_TAG = 0x05C7D1FE  # keys the Mac app presses for the model: MiniSkydiveConstants.syntheticEventTag
 _ESC_KEYCODE = 53
 
 
@@ -66,7 +67,7 @@ class GlobalEscMonitor:
                         if keycode != _ESC_KEYCODE:
                             return event
                         tag = int(Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData))
-                        if tag == SYNTHETIC_EVENT_TAG:
+                        if tag in (SYNTHETIC_EVENT_TAG, APP_EVENT_TAG):
                             return event
                         now = time.monotonic()
                         is_double = (now - self._last_esc_ts) <= self._double_window_s
