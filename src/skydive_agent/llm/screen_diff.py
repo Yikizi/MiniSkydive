@@ -25,7 +25,9 @@ def mark(jpeg: bytes) -> bytes:
 
 
 def _tiles(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    d = (np.maximum(a, b) - np.minimum(a, b)).max(axis=2) > 28
+    # Three fixed channels: avoid a generic per-pixel max reduction over RGB.
+    delta = np.maximum(a, b) - np.minimum(a, b)
+    d = (delta[..., 0] > 28) | (delta[..., 1] > 28) | (delta[..., 2] > 28)
     h, w = d.shape
     out = np.zeros((-(-h // TILE), -(-w // TILE)), bool)
     for y in range(out.shape[0]):  # the last row and column may be cut off

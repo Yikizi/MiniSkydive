@@ -71,3 +71,20 @@ def test_slow_drift_is_not_lost():
         a[300:360, 300:360] = 230 - 8 * i
         sent += len(c.pieces(url(a))) > 1
     assert sent >= 2
+
+
+def test_specialized_rgb_threshold_matches_generic_reduction():
+    from skydive_agent.llm.screen_diff import _tiles
+    rng = np.random.default_rng(42)
+    for h, w in [(1, 5), (32, 32), (33, 65), (91, 128)]:
+        a = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+        for channel in range(3):
+            for change in (0, 28, 29, 255):
+                b = a.copy()
+                b[..., channel] = np.where(a[..., channel] < 128, change, 255 - change)
+                c = a.copy()
+                c[..., channel] = np.where(a[..., channel] < 128, 0, 255)
+                mask = np.abs(c.astype(np.int16) - b).max(axis=2) > 28
+                expected = [[mask[y:y+32, x:x+32].sum() >= 5 for x in range(0, w, 32)]
+                            for y in range(0, h, 32)]
+                np.testing.assert_array_equal(_tiles(c, b), expected)
