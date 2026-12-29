@@ -59,14 +59,21 @@ class Canvas:
     def __init__(self, full_every: int):
         self.full_every = full_every
         self.pixels: np.ndarray | None = None
+        self._last_url: str | None = None
         self.updates = 0
         self.saved = 0  # pixels that were not sent
 
     def reset(self) -> None:
         self.pixels = None
+        self._last_url = None
 
     def pieces(self, url: str) -> list[tuple[str, str]]:
         """What to send for this picture: (text before it, picture), either may be empty."""
+        # After a crop update every changed tile was copied into pixels.
+        # An identical input therefore cannot trigger another crop.
+        if self.pixels is not None and self.updates < self.full_every - 1 and url == self._last_url:
+            h, w = self.pixels.shape[:2]
+            return self._unchanged(f"{w}x{h}")
         head, _, data = url.partition(",")
         if not head.startswith("data:image/jpeg"):
             return [("", url)]
@@ -82,7 +89,8 @@ class Canvas:
             return self._full(new, url)
         tiles = _tiles(old, new)
         if not tiles.any():
-            return [(f"[Screen update] The {size} screen looks exactly as in the screenshots you already have.", "")]
+            self._last_url = url
+            return self._unchanged(size)
         boxes = _boxes(tiles)
         area = sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in boxes) / tiles.size
         if len(boxes) > MAX_PARTS or area > MAX_AREA:
@@ -98,8 +106,14 @@ class Canvas:
             buf = io.BytesIO()
             Image.fromarray(part).save(buf, "JPEG", quality=92, subsampling=0)
             out.append((f"Part {n}: x from {l} to {r}, y from {t} to {b}", "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()))
+        self._last_url = url
         return out
 
+    @staticmethod
+    def _unchanged(size: str) -> list[tuple[str, str]]:
+        return [(f"[Screen update] The {size} screen looks exactly as in the screenshots you already have.", "")]
+
     def _full(self, new: np.ndarray, url: str) -> list[tuple[str, str]]:
+        self._last_url = url
         self.pixels, self.updates = new.copy(), 0
         return [("", url)]

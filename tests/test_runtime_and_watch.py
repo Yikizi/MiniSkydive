@@ -1430,3 +1430,19 @@ def test_task_summary_includes_total_steps(tmp_path):
     assert res["status"] == "completed"
     assert res["total_steps"] == 1
     assert len(res["steps"]) == 1
+
+
+def test_settle_overlaps_stream_tail():
+    from unittest.mock import AsyncMock, patch
+    from skydive_agent.agent.runtime import _settle_after_input
+    import asyncio
+
+    async def check():
+        with patch("skydive_agent.agent.runtime.time") as clock, patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
+            clock.monotonic.return_value = 10.125
+            await _settle_after_input(10.0, 250)
+            sleep.assert_awaited_once_with(0.125)
+            await _settle_after_input(9.0, 250)
+            assert sleep.await_count == 1
+
+    asyncio.run(check())

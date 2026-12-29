@@ -88,3 +88,19 @@ def test_specialized_rgb_threshold_matches_generic_reduction():
                 expected = [[mask[y:y+32, x:x+32].sum() >= 5 for x in range(0, w, 32)]
                             for y in range(0, h, 32)]
                 np.testing.assert_array_equal(_tiles(c, b), expected)
+
+
+def test_repeated_crop_skips_decode_but_keeps_refresh_and_reset(monkeypatch):
+    c, a = Canvas(3), scene()
+    first = url(a)
+    c.pieces(first)
+    a[100:120, 400:430] = 0
+    second = url(a)
+    assert len(c.pieces(second)) > 1
+    with monkeypatch.context() as m:
+        m.setattr(Image, "open", lambda *args: 1 / 0)
+        assert "exactly as" in c.pieces(second)[0][0]
+    assert len(c.pieces(first)) > 1
+    assert c.pieces(first) == [("", first)]
+    c.reset()
+    assert c.pieces(first) == [("", first)]

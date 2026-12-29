@@ -300,3 +300,26 @@ struct MiniSkydiveKitTests {
         #expect(tts.isSpeaking == false)
     }
 }
+
+@Test("Idle JPEG reuse requires identical bytes, shape and quality")
+func idleJPEGReuse() {
+    var cache = IdleJPEGCache()
+    var calls: UInt8 = 0
+    var buffer = [UInt8](repeating: 0, count: 16)
+    func check(_ quality: CGFloat = 0.6, _ width: Int = 2, _ idle: Bool = true) -> UInt8? {
+        buffer.withUnsafeBytes { p in
+            cache.encode(p.baseAddress!, stride: 8, width: width, height: 2, quality: quality, idle: idle) {
+                calls += 1
+                return Data([calls])
+            }?.first
+        }
+    }
+    #expect(check() == 1)
+    #expect(check() == 1)
+    buffer[14] = 1
+    #expect(check() == 2)
+    #expect(check(0.7) == 3)
+    #expect(check(0.7, 1) == 4)
+    #expect(check(0.7, 1, false) == 5)
+    #expect(check(0.7, 1) == 6)
+}

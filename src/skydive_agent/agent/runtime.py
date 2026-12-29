@@ -135,6 +135,16 @@ class OpenGoal:
         if not self.notes:
             return self.text
         return f"{self.text}\nSaid by the user since:\n" + "\n".join(f"- {n}" for n in self.notes[-6:])
+
+
+async def _settle_after_input(finished: float | None, delay_ms: int) -> None:
+    # The worker may finish while the model is still streaming the same turn.
+    elapsed = 0.0 if finished is None else time.monotonic() - finished
+    remaining = delay_ms / 1000.0 - elapsed
+    if remaining > 0:
+        await asyncio.sleep(remaining)
+
+
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
@@ -263,7 +273,7 @@ class SkyDiveRuntime:
             return frame, None
         try:
             with Image.open(io.BytesIO(frame.jpeg_bytes)) as raw_im:
-                im = raw_im.convert("RGB")
+                im = raw_im if raw_im.mode == "RGB" else raw_im.convert("RGB")
                 w, h = im.size
                 draw = ImageDraw.Draw(im)
 
@@ -1647,7 +1657,10 @@ class SkyDiveRuntime:
                 step_results: list[ActionResult] = []
                 cmd_queue: asyncio.Queue[ActionCommand | None] = asyncio.Queue()
 
+                last_input_end: float | None = None
+
                 async def executor_worker() -> None:
+                    nonlocal last_input_end
                     while True:
                         cmd = await cmd_queue.get()
                         if cmd is None:
@@ -1704,6 +1717,7 @@ class SkyDiveRuntime:
                         else:
                             await self._note_input(cmd)
                             res = await self.executor.execute(cmd, self._latest_frame)
+                            last_input_end = time.monotonic()
                             if self.tools.feed is not None:
                                 self.tools.feed.finished(cmd.verb)
                         step_results.append(res)
@@ -1770,7 +1784,7 @@ class SkyDiveRuntime:
                         acted_any = True
                         if any(r.command.verb not in _OVERLAY_VERBS for r in executed_safe):
                             if self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
-                                await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+                                await _settle_after_input(last_input_end, self.cfg.agent.post_action_settle_ms)
                             if all(r.command.verb == "wait" for r in executed_safe):
                                 self._capture_if_enabled("after_early_action")
                             else:
@@ -1828,7 +1842,7 @@ class SkyDiveRuntime:
                     any_gui_executed_in_task = True
                 if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
                     if self.tools.feed is None or not self.tools.feed.live:  # with a live picture the screenshot waits for the result itself
-                        await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+                        await _settle_after_input(last_input_end, self.cfg.agent.post_action_settle_ms)
 
                 if acted_any:
                     await self._run_due_duties()  # before the screenshot, so Terra sees what it did

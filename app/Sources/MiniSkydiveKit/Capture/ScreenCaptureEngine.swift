@@ -155,6 +155,35 @@ public final class FrameDiffEstimator {
     }
 }
 
+/// Confined to sampleQueue. Only retain pixels during sustained idle periods.
+/// A zero tile score is sampled, so it cannot by itself prove JPEG reuse is safe.
+struct IdleJPEGCache {
+    private var pixels = Data()
+    private var key: [Int] = []
+    private var quality: CGFloat = 0
+    private var jpeg: Data?
+
+    mutating func encode(_ base: UnsafeRawPointer, stride: Int, width: Int, height: Int,
+                         quality: CGFloat, idle: Bool, make: () -> Data?) -> Data? {
+        let count = stride * height
+        guard idle, count <= 8 * 1024 * 1024 else {
+            if jpeg != nil { self = IdleJPEGCache() }
+            return make()
+        }
+        let shape = [width, height, stride]
+        if let jpeg, key == shape, self.quality == quality,
+           pixels.withUnsafeBytes({ memcmp($0.baseAddress!, base, count) == 0 }) {
+            return jpeg
+        }
+        guard let data = make() else { return nil }
+        pixels = Data(bytes: base, count: count)
+        key = shape
+        self.quality = quality
+        jpeg = data
+        return data
+    }
+}
+
 /// Clean-room ScreenCaptureKit live screen stream producing JPEG frames and change metadata.
 public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     public var onFrame: ((Data, CapturedFrameMeta) -> Void)?
@@ -167,6 +196,7 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
     public private(set) var isCapturing: Bool = false
     public private(set) var permissionDenied: Bool = false
 
+    private var idleJPEG = IdleJPEGCache()
     private let sampleQueue = DispatchQueue(label: "ai.miniskydive.capture", qos: .userInitiated)
     private let diffEstimator = FrameDiffEstimator()
 
@@ -340,6 +370,7 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         currentFilter = nil
         currentConfiguration = nil
         try? await existing.stopCapture()
+        sampleQueue.async { [weak self] in self?.idleJPEG = IdleJPEGCache() }
     }
 
     private func nextSequence() -> UInt32 {
@@ -468,8 +499,12 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             return
         }
 
-        guard let cgImage = Self.wrap(base, bytesPerRow: bytesPerRow, width: w, height: h),
-              let jpegData = Self.encodeJPEG(cgImage, quality: jpegQuality) else { return }
+        let quality = jpegQuality
+        guard let jpegData = idleJPEG.encode(base, stride: bytesPerRow, width: w, height: h,
+                                             quality: quality, idle: !isFirst && !hasChange, make: {
+            guard let image = Self.wrap(base, bytesPerRow: bytesPerRow, width: w, height: h) else { return nil }
+            return Self.encodeJPEG(image, quality: quality)
+        }) else { return }
         lastEmitTime = now
         hasEmittedFirstFrame = true
         let seq = nextSequence()
