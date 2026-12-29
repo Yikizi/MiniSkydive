@@ -72,8 +72,6 @@ if [ "${SKYDIVE_BUNDLE_SENSEVOICE:-1}" = "1" ]; then
     else
       echo "    Fetching SenseVoice-Small ($fname) into build cache..."
       curl -fL --retry 3 -o "$BUILD_SV_CACHE/$fname.part" \
-        "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/$fname" \
-        || curl -fL --retry 3 -o "$BUILD_SV_CACHE/$fname.part" \
         "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/$fname"
       mv "$BUILD_SV_CACHE/$fname.part" "$BUILD_SV_CACHE/$fname"
       cp "$BUILD_SV_CACHE/$fname" "$BACKEND_DIR/models/sensevoice/$fname"
@@ -103,13 +101,10 @@ cp "$ROOT/pyproject.toml" "$ROOT/README.md" "$ROOT/LICENSE" "$PKG_SRC/"
 rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo' --exclude '*.egg-info' --exclude '.DS_Store' \
   "$ROOT/src" "$PKG_SRC/"
 
-PYPI_FALLBACK="https://pypi.tuna.tsinghua.edu.cn/simple"
-"${RUN_PY[@]}" -m pip install --quiet --disable-pip-version-check "$PKG_SRC" \
-  || "${RUN_PY[@]}" -m pip install --quiet --disable-pip-version-check -i "$PYPI_FALLBACK" "$PKG_SRC"
+"${RUN_PY[@]}" -m pip install --quiet --disable-pip-version-check "$PKG_SRC"
 
 if [ ! -f "$BACKEND_DIR/models/silero_vad.onnx" ]; then
-  "${RUN_PY[@]}" -m pip install --quiet --no-deps silero-vad \
-    || "${RUN_PY[@]}" -m pip install --quiet -i "$PYPI_FALLBACK" --no-deps silero-vad
+  "${RUN_PY[@]}" -m pip install --quiet --no-deps silero-vad
   SILERO_FOUND="$("${RUN_PY[@]}" -c 'from skydive_agent.audio.vad import _locate_silero_onnx; print(_locate_silero_onnx())')"
   cp "$SILERO_FOUND" "$BACKEND_DIR/models/silero_vad.onnx"
   "${RUN_PY[@]}" -m pip uninstall -y --quiet silero-vad || true

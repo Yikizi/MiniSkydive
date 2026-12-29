@@ -197,6 +197,9 @@ public final class BrainLauncher {
                 "--port", String(port),
             ]
             var env = ProcessInfo.processInfo.environment
+            // Only MiniSkydive-specific provider configuration belongs in the brain.
+            env.removeValue(forKey: "OPENAI_API_KEY")
+            env.removeValue(forKey: "OPENAI_BASE_URL")
             let basePath = env["PATH"] ?? "/usr/bin:/bin"
             env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(basePath)"
             env["PYTHONUNBUFFERED"] = "1"

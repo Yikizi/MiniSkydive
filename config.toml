@@ -12,6 +12,7 @@ allowed_origins = []
 allowed_hosts = []
 
 [llm]
+dialect = "codex"
 base_url = "http://127.0.0.1:8000/v1"
 model = "your-vision-model"
 api_key_env = "SKYDIVE_API_TOKEN"
@@ -19,6 +20,12 @@ timeout_s = 60.0
 action_max_tokens = 768
 reflect_max_tokens = 6144
 reflect_reasoning_effort = "low"
+# Sampling temperatures for OpenAI-compatible HTTP VLMs. Set to -1 to omit `temperature` from requests
+# (for models that require a fixed temperature). Temperature-related HTTP 400s also auto-omit and retry once.
+# action_temperature = 0.1
+# reflect_temperature = 0.2
+# Top-level reasoning_effort used on Kimi/Moonshot endpoints where thinking cannot be disabled ("low"/"high"/"max").
+# fast_reasoning_effort = "low"
 
 # Subscription providers, no API key: dialect = "codex" | "claude_code" | "antigravity"
 # agent_fast_model acts, agent_smart_model checks and plans; empty = the provider's default.
@@ -38,6 +45,13 @@ compact_evicted_summary = true
 prefill_on_rollover = true
 image_token_estimate = 900
 runs_dir = "~/Library/Application Support/Skydive-Agent/runs"
+# Bounded on-disk screenshot retention for 7x24 sessions (`runs/<session>/frames/`).
+# Oldest frames are pruned once any limit is exceeded; the newest `min_keep` frames are always kept.
+# Set a limit to 0 to disable that dimension (e.g. max_age_hours = 0 disables age-based expiry).
+frame_retention_max_files = 4000
+frame_retention_max_bytes = 1073741824  # 1 GiB
+frame_retention_max_age_hours = 0.0
+frame_retention_min_keep = 64
 
 [vad]
 # Runs locally on CPU via Silero ONNX (no GPU needed); only detected speech WAV is sent to ASR
@@ -58,16 +72,28 @@ partial_interval_ms = 350
 # Switch to `http` (or toggle in App UI) anytime to use a remote OpenAI-compatible ASR API with its own key.
 # `parakeet`: Parakeet v3 on the Apple Neural Engine (25 languages incl. Estonian), about a fifth of the CPU.
 mode = "parakeet"  # parakeet | local | http | ws | auto | mock
-endpoint = "https://api.siliconflow.cn/v1/audio/transcriptions"
+local_profile = "sensevoice-small"
+endpoint = ""
 model = "FunAudioLLM/SenseVoiceSmall"
 api_key_env = "SKYDIVE_ASR_TOKEN"
 language = ""
+
+[tts]
+# Optional voice reply output (`native` = zero-size OS TTS, `http` = OpenAI-compatible /v1/audio/speech)
+enabled = false
+mode = "native"  # native | http
+endpoint = ""
+model = ""
+voice = ""
+rate = 1.0
+api_key_env = "SKYDIVE_TTS_TOKEN"
 
 [agent]
 max_steps_per_task = 0  # 0 = no limit; a task that is stuck pauses by itself and says so
 fast_burst_max_steps = 12
 reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
 coord_space = "pixel"
+display_target = "auto"  # "auto" (follow active cursor/window screen) | monitor ID ("1", "2", ...)
 dry_run = false
 post_action_settle_ms = 180
 post_action_fresh_timeout_ms = 400

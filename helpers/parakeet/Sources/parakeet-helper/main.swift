@@ -21,7 +21,7 @@ func readExactly(_ count: Int) -> Data? {
 
 let dir = CommandLine.arguments.count > 1 ? URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true) : nil
 do {
-    let models = try await AsrModels.downloadAndLoad(to: dir, version: .v3)
+    let models = try AsrModels.loadLocal(from: dir ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3"), version: .v3)
     let asr = AsrManager(config: .default)
     try await asr.loadModels(models)
     let layers = await asr.decoderLayerCount

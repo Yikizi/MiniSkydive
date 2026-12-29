@@ -1,18 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - main
-      - "feat/**"
-      - "fix/**"
-      - "chore/**"
-  pull_request:
-    branches:
-      - main
-      - "feat/**"
-      - "fix/**"
-      - "chore/**"
   workflow_dispatch:
 
 concurrency:
@@ -123,7 +111,7 @@ jobs:
         working-directory: app
         run: |
           swift build
-          swift test
+          ../scripts/test-mac.sh
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

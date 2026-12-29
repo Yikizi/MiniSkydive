@@ -80,14 +80,14 @@ __DEVICE_INTRO__
 Shared Memory, Grounding & Coordinate Rules:
 - All interaction history and every screenshot are persisted chronologically with exact millisecond timestamps in `history.txt` (and `frames/`).
 - The conversation messages above are your active 128K sliding memory window of those timestamped screenshots and actions. Rely on them faithfully.
-- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates are strictly **exact screenshot pixel coordinates** matching the resolution `W×H` stated with each screenshot (`0 0` = top-left corner, `W H` = bottom-right corner). After a pointer action, a red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed.
+- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates are strictly __COORD_RULE__ (`0 0` = top-left corner, __BOTTOM_RIGHT__ = bottom-right corner). After a pointer action, a red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed.
 - **Act Directly on Current Screen**: Always inspect the latest screenshot first. If the target content, button, media, or element is already visible on screen, interact with it directly instead of re-searching or re-navigating.
 
 You operate in TWO strictly separated modes indicated by the final user message tag:
 
 1. `[MODE: FAST_ACTION]` (no thinking / instant streaming execution):
    - Output ONLY plain-text executable command lines (one command per line, no prose, no markdown fences, no XML/DSML/tool-call tags; when tracking moving or changing elements across sequential `wait` steps, include a brief `# state: ...` line right before `wait` to carry the updated visual state forward from the attached motion sequence).
-   - Coordinates `(X, Y)` are exact image pixel coordinates matching the latest screenshot's `W×H` resolution.
+   - Coordinates `(X, Y)` are __ACTION_COORDS__.
    - Supported commands:
      say "concise answer or message shown in a floating desktop pop-up"
      open_app "App Name"
@@ -157,22 +157,27 @@ You operate in TWO strictly separated modes indicated by the final user message 
      * **Reminders**: when you yourself have to look again later: `remind NAME in=90: check that Paul has 3 to 8 worms and adjust the duty`, or `remind NAME every=5m: ...` (s, m, h; both together is fine). You are woken with that text, also when everything has stopped, after a restart, or while you wait for the user. Write it so that you understand it without the rest. Use it instead of waiting in place for a download, a build or a reply, and after setting a duty you are not sure of. `drop_reminder NAME`, or `drop_reminder all`. When the user asks to be reminded of something, use it as well and `say` it when it is due.
      * **Reflexes**: when something must be done the moment it becomes possible (a button turns blue, a light changes, a window opens for a second), you are far too slow and so is a new script each time. Arm a reflex BEFORE the cue: `set_reflex verify when=751,512 is=#4285f4: click 776 520`, or `not=#9aa0a6` (the color it has now) if you do not know the color to come. Options before the colon: `tol=40`, `once`. Actions: `click X Y`, `press KEY`, joined by `&&`. The runtime acts within a few hundredths of a second, every time the cue comes back, also while you wait or talk. Pick a point of plain color, not text. It ends with the goal or with `drop_reflex NAME`; drop it when the button could mean something else. Whenever you are about to wait for the user or the screen and know what you will do then, arm a reflex first.
      * `save_skill`, `set_duty`, `drop_duty`, `set_reflex`, `drop_reflex`, `remind`, `drop_reminder`, `set_codeword`, `drop_codeword` and `stop_script` may stand as single lines at the top of `next_action_plan`, with the plan or a `run_...` directive after them; that saves a round.
-   - If more steps, visual refinement, or a user-facing `say` reply are needed: `task_completed=false`, `should_continue=true`, and write a clear, concrete **ordered milestone plan** in `next_action_plan` (step 1 with exact pixel coordinates `X, Y` in `0..W, 0..H` for the immediate next UI element + subsequent milestones so the fast executor stays on track). If the fast executor is looping or stuck on a minor side effect, abandon the failing approach and switch to a cleaner strategy toward the main goal.
+   - If more steps, visual refinement, or a user-facing `say` reply are needed: `task_completed=false`, `should_continue=true`, and write a clear, concrete **ordered milestone plan** in `next_action_plan` (step 1 with __PLAN_COORDS__ for the immediate next UI element + subsequent milestones so the fast executor stays on track). If the fast executor is looping or stuck on a minor side effect, abandon the failing approach and switch to a cleaner strategy toward the main goal.
    - **Goals without a clear end** (play a game, be the best at it, keep something going): look first for what ends it or counts as winning, and for everything on the screen that can help. Do the cheap things with a lasting effect first: an upgrade you can afford comes before more clicking. Whatever keeps coming back (rewards, offers, questions) goes into ONE background script together with the main work, so that nothing is left out when you turn to something else; when you replace that script, keep all it did. While it runs, read the score and look for something better. If the score has not really grown for a minute, or three tries were no better, change the approach instead of repeating it. A level, a milestone or an achievement is not the end: `task_completed=true` only when it is won, lost for good, or has reached what the user named.
    - If truly blocked or waiting on user input: `task_completed=false`, `should_continue=false`, and note the blocker briefly in `next_action_plan`.
 """
 
 
-def build_system_prompt(target: str = "macos", *, host_platform: str | None = None) -> str:
+def build_system_prompt(target: str = "macos", *, coord_space: str = "pixel", host_platform: str | None = None) -> str:
     """Build the immutable Message 0 system prompt tailored to the resolved device target.
 
     `host_platform` (default `sys.platform`) is the OS running MiniSkydive; it decides the `run_bash` shell hint.
     """
+    normalized = coord_space == "normalized"
     resolved = normalize_device_target(target)
     profile = _PLATFORM_PROMPT_PROFILES.get(resolved, _PLATFORM_PROMPT_PROFILES["macos"])
     shell_hint = _WINDOWS_RUN_BASH_HINT if (host_platform or sys.platform) == "win32" else ""
     return (
         _SYSTEM_PROMPT_TEMPLATE
+        .replace("__COORD_RULE__", "**normalized to 0..1000 independently on each axis** regardless of screenshot size" if normalized else "**exact screenshot pixel coordinates** matching the resolution `W×H` stated with each screenshot")
+        .replace("__BOTTOM_RIGHT__", "`1000 1000`" if normalized else "`W H`")
+        .replace("__ACTION_COORDS__", "normalized integers from 0 to 1000 on each axis" if normalized else "exact image pixel coordinates matching the latest screenshot's `W×H` resolution")
+        .replace("__PLAN_COORDS__", "normalized coordinates `X, Y` in `0..1000, 0..1000`" if normalized else "exact pixel coordinates `X, Y` in `0..W, 0..H`")
         .replace("__RUN_BASH_SHELL_HINT__", shell_hint)
         .replace("__SCRIPT_LIB__", _MACOS_SCRIPT_LIB if resolved == "macos" else "")
         .replace("__DEVICE_INTRO__", profile["device_intro"])

@@ -1,91 +1,50 @@
 #!/bin/bash
-# One-command installer for Skydive-Agent (macOS Apple Silicon / Intel, macOS 14+)
 set -euo pipefail
-
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-cd "$ROOT"
-
-echo "============================================================"
-echo "  Skydive-Agent Installer"
-echo "  Project root: $ROOT"
-echo "============================================================"
-
-# 1. Check macOS Swift toolchain
-if ! command -v swift >/dev/null 2>&1; then
-  echo "[ERR] Swift / Xcode Command Line Tools not found." >&2
-  echo "      Run: xcode-select --install" >&2
+umask 077
+cd "$(dirname "$0")"
+root="$(pwd -P)"
+case "${1:-}" in ""|--build-only) ;; *) echo "Usage: ./install.sh [--build-only]" >&2; exit 2;; esac
+[[ $(uname -sm) == 'Darwin arm64' ]] || { echo "Requires Apple Silicon"; exit 1; }
+xcrun --find swift >/dev/null
+command -v uv >/dev/null || { echo "Install uv first (brew install uv)"; exit 1; }
+if [[ ! -x .venv/bin/python ]]; then uv --no-config venv --python 3.12 .venv; fi
+.venv/bin/python -c 'import sys; assert sys.version_info[:2]==(3,12), "Use a fresh checkout with Python 3.12"'
+uv --no-config pip install --no-deps -r requirements-mac.lock --python .venv/bin/python --require-hashes --only-binary :all: --default-index https://pypi.org/simple
+.venv/bin/python - <<'PY'
+from pathlib import Path
+import site
+(Path(site.getsitepackages()[0])/'miniskydive.pth').write_text(str(Path('src').resolve())+'\n')
+PY
+.venv/bin/python -c 'from skydive_agent.api import server; from skydive_agent.audio.vad import _locate_silero_onnx; print(_locate_silero_onnx())'
+.venv/bin/python helpers/parakeet/prepare.py
+swift build --package-path helpers/parakeet -c release -j 4 --force-resolved-versions
+helpers/parakeet/.build/release/parakeet-helper </dev/null | grep '"ready".*true'
+SKYDIVE_SKIP_BRAIN_JSON=1 SKYDIVE_BUNDLE_OUT=build.noindex bash app/scripts/bundle.sh
+app="$root/app/build.noindex/MiniSkydive.app"
+codesign --verify --strict "$app"
+if [[ ${1:-} == --build-only ]]; then echo "Built $app"; exit; fi
+support="$HOME/Library/Application Support/Skydive-Agent"
+mkdir -p "$support" "$HOME/Applications"
+dest="$HOME/Applications/MiniSkydive.app"
+if [[ -d /Applications/MiniSkydive.app ]]; then dest=/Applications/MiniSkydive.app; fi
+if pgrep -x MiniSkydive >/dev/null; then echo "Quit MiniSkydive before installing"; exit 1; fi
+backup=$(mktemp -d "$support/backup.XXXXXXXX")
+if [[ -f "$support/brain.json" ]]; then cp "$support/brain.json" "$backup/"; fi
+stage=$(mktemp -d "$(dirname "$dest")/.miniskydive.XXXXXXXX")
+ditto "$app" "$stage/MiniSkydive.app"
+codesign --verify --strict "$stage/MiniSkydive.app"
+.venv/bin/python - "$root" "$support" <<'PY'
+import sys,json,pathlib
+root,support=map(pathlib.Path,sys.argv[1:])
+(support/'brain.json.new').write_text(json.dumps(dict(root=str(root), python=str(root/'.venv/bin/python'))))
+PY
+if [[ -d "$dest" ]]; then mv "$dest" "$backup/MiniSkydive.app"; fi
+if ! mv "$stage/MiniSkydive.app" "$dest" || ! mv "$support/brain.json.new" "$support/brain.json"; then
+  if [[ -d "$dest" ]]; then mv "$dest" "$stage/failed.app"; fi
+  if [[ -d "$backup/MiniSkydive.app" ]]; then mv "$backup/MiniSkydive.app" "$dest"; fi
   exit 1
 fi
-echo "[OK] Swift: $(swift --version | head -n 1)"
-
-# 2. Pick Python 3.11+ or uv
-find_python() {
-  for cand in python3.12 python3.11 python3.13 python3; do
-    if command -v "$cand" >/dev/null 2>&1; then
-      if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-        command -v "$cand"
-        return 0
-      fi
-    fi
-  done
-  return 1
-}
-
-# Silero VAD ONNX weights, installed WITHOUT the 2 GB PyTorch. Optional: if the download fails the
-# brain falls back to its built-in energy VAD, so warn and keep installing instead of aborting.
-install_silero_vad() {
-  if ! "$@" --no-deps silero-vad; then
-    echo "[WARN] silero-vad could not be installed; MiniSkydive will fall back to the built-in energy VAD." >&2
-    echo "       Retry later with: $* --no-deps silero-vad" >&2
-  fi
-}
-
-if command -v uv >/dev/null 2>&1; then
-  echo "[..] Setting up Python virtualenv via uv..."
-  if [ ! -x "$ROOT/.venv/bin/python" ]; then
-    uv venv --python 3.12 "$ROOT/.venv" || uv venv "$ROOT/.venv"
-  fi
-  uv pip install --python "$ROOT/.venv/bin/python" -e "$ROOT"
-  install_silero_vad uv pip install --python "$ROOT/.venv/bin/python"
-else
-  PY_BIN="$(find_python || true)"
-  if [ -z "$PY_BIN" ]; then
-    echo "[ERR] Python 3.11+ is required (or install uv: brew install uv)." >&2
-    exit 1
-  fi
-  echo "[..] Setting up Python virtualenv via $PY_BIN..."
-  if [ ! -x "$ROOT/.venv/bin/python" ]; then
-    "$PY_BIN" -m venv "$ROOT/.venv"
-  fi
-  "$ROOT/.venv/bin/python" -m pip install --upgrade pip wheel setuptools
-  "$ROOT/.venv/bin/python" -m pip install -e "$ROOT"
-  install_silero_vad "$ROOT/.venv/bin/python" -m pip install
-fi
-
-# 3. Verify local Silero ONNX VAD + Quartz bindings
-echo "[..] Verifying Python runtime & local Silero ONNX VAD..."
-"$ROOT/.venv/bin/python" -c "
-from skydive_agent.audio.vad import make_vad
-from skydive_agent.config import load_config
-cfg = load_config('config.toml')
-vad = make_vad(cfg.vad)
-print('[OK] Local VAD backend ready:', vad.backend_name)
-"
-
-# 4. Build native Skydive-Agent.app & register local brain path
-echo "[..] Building native macOS menu-bar app (Release)..."
-chmod +x "$ROOT/app/scripts/bundle.sh" "$ROOT/start_app.sh"
-"$ROOT/app/scripts/bundle.sh"
-
-echo ""
-echo "============================================================"
-echo "  Install complete!"
-echo "============================================================"
-echo "Next steps:"
-echo "  1. Configure your API Base URL, Model, and API Token in .env.local (see .env.example),"
-echo "     config.toml, POST /v1/config, or directly inside the macOS App -> API Config."
-echo "  2. Launch Skydive-Agent:"
-echo "       ./start_app.sh"
-echo "  3. First launch: grant macOS Microphone, Accessibility, and"
-echo "     Screen Recording permissions when prompted (or in System Settings)."
-echo "============================================================"
+rmdir "$stage"
+echo "Installed $dest (backup $backup). Keep $root in place."
+echo "Before opening: replay captures the main screen even with mic off. History keeps up to 4000 screenshots / 1 GiB per session and prunes old frames on startup. Text logs persist. Selected cloud providers receive task content and images."
+if ! command -v codex >/dev/null; then echo "Install Codex CLI and sign in or choose another provider in Settings."; fi
