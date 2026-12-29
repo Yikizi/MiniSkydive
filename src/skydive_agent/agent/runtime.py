@@ -150,9 +150,22 @@ _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
 _FAST_OUTPUT = (
-    "Emit every GUI command you can already decide from this screenshot (one if the next depends on its result), or stream the full sequence of screen overlay lines followed by done, "
+    "Batch all independent, visible, stable targets in order, one command per line. Stop before any step that needs "
+    "new evidence, a layout change or confirmation. Never guess a future target. If this click or click sequence "
+    "should finish the entire goal, append a separate final line `# verify` so the planner checks the new screen. "
+    "Otherwise stop after the commands for a new view. Finish overlays with done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
+
+
+def _verify_clicks(output: str, results: list[ActionResult], frame: ScreenFrame | None, fresh: bool) -> bool:
+    """A request for the normal foreground check, never a claim of success."""
+    return (
+        fresh and frame is not None and bool(results)
+        and frame.ts > results[-1].finished_at
+        and output.rsplit("\n", 1)[-1].strip() == "# verify"
+        and all(r.command.verb == "click" and r.ok and not r.simulated for r in results)
+    )
 
 
 class SkyDiveRuntime:
@@ -1556,7 +1569,7 @@ class SkyDiveRuntime:
                     streak_note = (
                         f"You have now done {streak} turns of `{streak_kind}` in a row. If more of the same is coming, or speed matters, "
                         '`escalate "script: ..."` so that a script does it.\n'
-                        if streak >= _STREAK and streak % _STREAK == 0
+                        if self.cfg.agent.allow_slow_bash and streak >= _STREAK and streak % _STREAK == 0
                         else ""
                     )
                     res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
@@ -1942,8 +1955,16 @@ class SkyDiveRuntime:
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
+                # Route the last click directly to the verifier, even at a routine check boundary.
+                # A stale image, an error, a repeated action or a pending planner keeps the ordinary loop.
+                verify_clicks = (
+                    not proactive_watch and bg_check is None and not repeated_same_action
+                    and not self._live_stream_notes
+                    and _verify_clicks(raw_action_text, step_results, post_frame, post_frame_fresh)
+                )
                 must_stop = (
-                    (not step_results)
+                    verify_clicks
+                    or (not step_results)
                     or fast_emitted_done
                     or fast_escalated
                     or (not had_gui_action)

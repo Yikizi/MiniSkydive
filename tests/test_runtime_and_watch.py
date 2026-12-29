@@ -1446,3 +1446,71 @@ def test_settle_overlaps_stream_tail():
             assert sleep.await_count == 1
 
     asyncio.run(check())
+
+
+def test_verify_requires_fresh_successful_clicks():
+    from dataclasses import replace
+    from skydive_agent.agent.runtime import _verify_clicks
+    from skydive_agent.types import ActionCommand
+
+    click = ActionResult(ActionCommand("click", {"x": 1, "y": 2}, "click 1 2"))
+    frame = ScreenFrame(b"pixels", 100, 100, ts=click.finished_at + 1)
+    output = "click 1 2\n# verify"
+    assert _verify_clicks(output, [click], frame, True)
+    assert not _verify_clicks(output, [click], frame, False)
+    assert not _verify_clicks(output, [click], None, True)
+    assert not _verify_clicks(output, [click], replace(frame, ts=click.finished_at), True)
+    assert not _verify_clicks(output, [], frame, True)
+    assert not _verify_clicks("click 1 2", [click], frame, True)
+    assert not _verify_clicks(output + "\nclick 1 2", [click, click], frame, True)
+    for other in (replace(click, ok=False), replace(click, simulated=True),
+                  replace(click, command=ActionCommand("press", {}, "press enter"))):
+        assert not _verify_clicks(output, [other, click], frame, True)
+
+
+def test_verification_at_burst_limit_can_reject_and_continue(tmp_path):
+    calls = []
+
+    class Model:
+        last_usage = {}
+        last_ttft_ms = 1
+
+        async def stream_fast_action(self, messages):
+            calls.append("fast")
+            if calls.count("fast") == 1:
+                yield "click 30 30\nclick 100 100\n# ver"
+                yield "ify\n"
+            else:
+                yield "click 220 220\n# verify"
+
+        async def reflect_low_thinking(self, messages):
+            calls.append("verify")
+            complete = calls.count("verify") == 2
+            return LLMCallResult(content=json.dumps({
+                "task_completed": complete, "should_continue": not complete,
+                "next_action_plan": "" if complete else "Click the unexpected extra tile.",
+            }), elapsed_ms=1)
+
+        async def aclose(self):
+            pass
+
+    async def execute(cmd, frame):
+        calls.append(cmd.args["x"])
+        return ActionResult(cmd)
+
+    async def run():
+        cfg = AppConfig(vad=VADConfig(backend="energy"), agent=AgentConfig(
+            dry_run=False, fast_burst_max_steps=1, max_steps_per_task=3,
+            post_action_settle_ms=0, allow_slow_bash=False, parallel_planner=True,
+        ))
+        rt = SkyDiveRuntime(cfg, llm=Model(), asr=MockASR(), executor=CallbackExecutor(execute),
+                            history=HistoryStore(tmp_path, session_id="verify"),
+                            frame_provider=lambda seq: ScreenFrame(_render_scene(), 800, 500, seq))
+        try:
+            result = await rt.submit_text("Click the tiles until complete")
+            assert result["status"] == "completed"
+            assert calls == ["fast", 30, 100, "verify", "fast", 220, "verify"]
+        finally:
+            await rt.aclose()
+
+    asyncio.run(run())
