@@ -70,6 +70,7 @@ class LLMConfig:
     agent_smart_effort: str = "medium"
     agent_screen_diffs: bool = True  # Codex: after the first screenshot send only what changed
     agent_smart_priority: bool = False
+    gemini_decisions: bool = False  # opt in to cloud image checks and voice routing
     fallback_base_url: str = ""
     fallback_model: str = ""
     fallback_api_key_value: str = ""

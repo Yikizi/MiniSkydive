@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from .screen_diff import Canvas
+from .decisions import Decisions
 from ..config import LLMConfig
 from .client import LLMCallResult, UnifiedDualModeLLM
 
@@ -758,6 +759,7 @@ class AgentAwareLLM(UnifiedDualModeLLM):
     def __init__(self, cfg: LLMConfig, **kwargs: Any):
         super().__init__(cfg, **kwargs)
         self._lanes: dict[str, Lane] = {}
+        self.decisions = Decisions()
 
     def for_session(self, session_id: str) -> "AgentAwareLLM":
         child = AgentAwareLLM(self.cfg, http_client=self._client, session_id=session_id)
@@ -840,6 +842,10 @@ class AgentAwareLLM(UnifiedDualModeLLM):
     async def voice_intent(self, text: str, goal: str, plan: str) -> tuple[str, str]:
         """Separate tool-free thread. Its responses never enter the action parser."""
         payload = json.dumps(dict(turn=time.monotonic_ns(), goal=goal, plan=plan, utterance=text), ensure_ascii=False)
+        if self.cfg.gemini_decisions:
+            route = await self.decisions.voice(payload, getattr(self, "trace", None))
+            if route:
+                return route, ""
         messages = [{"role": "system", "content": VOICE_PROMPT}, {"role": "user", "content": payload}]
         raw = "".join([t async for t in self._run("voice", messages)]).strip()
         kind, _, reply = raw.partition(":")
@@ -848,8 +854,21 @@ class AgentAwareLLM(UnifiedDualModeLLM):
             return kind, reply.strip()[:360]
         raise AgentError("Unrecognized voice intent")
 
+    async def voice_answer(self, route: str, text: str, goal: str, plan: str) -> str:
+        payload = json.dumps(dict(turn=time.monotonic_ns(), goal=goal, plan=plan, utterance=text,
+                                  selected_route=route), ensure_ascii=False)
+        messages = [{"role": "system", "content": VOICE_PROMPT},
+                    {"role": "user", "content": payload + "\nUse the selected route. Answer briefly."}]
+        raw = "".join([t async for t in self._run("voice", messages)]).strip()
+        kind, _, reply = raw.partition(":")
+        return reply.strip()[:360] if kind in ("SIDE", "HOLD") else ""
+
     async def look(self, question: str, jpeg: bytes) -> str:
         """One question about one picture, for a duty. The clock makes every question a new one for the thread."""
+        if self.cfg.gemini_decisions:
+            verdict = await self.decisions.look(question, jpeg, getattr(self, "trace", None))
+            if verdict:
+                return verdict
         url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
         messages = [
             {"role": "system", "content": LOOK_PROMPT},
@@ -885,6 +904,7 @@ class AgentAwareLLM(UnifiedDualModeLLM):
                 await (await self._lane("voice")).warm(VOICE_PROMPT + _NO_TOOLS)
 
     async def release_remote_session(self) -> None:
+        await self.decisions.close()
         lanes, self._lanes = list(self._lanes.values()), {}
         for lane in lanes:
             await lane.close()

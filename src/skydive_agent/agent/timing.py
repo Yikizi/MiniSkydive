@@ -33,6 +33,8 @@ class Timing:
 
     def key(self, role):
         cfg = self.cfg
+        if role == "look" and getattr(cfg, "gemini_decisions", False):
+            return "google/gemini-decision-2/low/look"
         provider = cfg.dialect.lower()
         fast, smart = DEFAULTS.get(provider, (cfg.model, cfg.model))
         model, effort = {

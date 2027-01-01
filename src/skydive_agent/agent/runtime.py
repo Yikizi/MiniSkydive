@@ -810,7 +810,22 @@ class SkyDiveRuntime:
                     goal.waiting = "user"
                     self.upkeep.save()
                 if kind in ("SIDE", "HOLD"):
-                    await self._say(0, answer)
+                    if not answer and isinstance(self.llm, AgentAwareLLM):
+                        # Apply HOLD before generating speech. SIDE can release the action loop now.
+                        if kind == "SIDE":
+                            self._voice_clear.set()
+                            if not self.vad.in_speech:
+                                self.set_soft_pause(False)
+                        before_reply = self._stop_generation
+                        try:
+                            async with asyncio.timeout(6):
+                                answer = await self.llm.voice_answer(kind, text, goal.prompt()[:900], goal.plan[:600])
+                        except Exception as exc:
+                            self.history.trace("voice_answer_error", error=type(exc).__name__)
+                        if before_reply != self._stop_generation or self._open_goal is not goal:
+                            return "STALE"
+                    if answer or kind == "HOLD":
+                        await self._say(0, answer or "Paused.")
                 return kind
             finally:
                 self._voice_clear.set()
