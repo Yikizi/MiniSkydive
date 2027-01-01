@@ -43,7 +43,8 @@ HOLD: brief explanation for objection, alarm, stop, hesitation about what you're
 SIDE: brief answer for curiosity or status request that allows work to continue.
 ACK for pure praise, filler or noise.
 TASK for instructions, new preferences, a continuation, or a request that needs action. A stop request always takes precedence.
-If unsure whether the user objects choose HOLD. In SIDE/HOLD answer in user's language, under 24 words, from plan and evidence only. Distinguish plans from actual results. Don't invent progress, promise action or claim external processes stopped. No questions or tools."""
+If unsure whether the user objects choose HOLD. In SIDE/HOLD answer in user's language, under 24 words, from plan and evidence only. Distinguish plans from actual results. Don't invent progress, promise action or claim external processes stopped. No questions or tools.
+Classify ONLY the last utterance, not earlier turns. A casual aside with "by the way", "btw" or "muide" and no objection is SIDE even if it asks why. A challenge or stop overrides polite framing. Examples: "hey just curious why this approach?" SIDE. "Hang on, why this approach?" HOLD. "By the way don't do that" HOLD."""
 ROTATE_TOKENS = {"fast": 45_000, "smart": 120_000, "look": 9_000, "voice": 4_000}
 FULL_SCREEN_EVERY = {"fast": 5, "smart": 12, "look": 1, "voice": 1}  # in between only what changed (screen_diff.py)
 CARRY_CHARS = 24_000
