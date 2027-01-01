@@ -1133,6 +1133,13 @@ class SkydiveAppSession:
         if not goal:
             return
         await self.interrupt_tts("new_input")
+        if source == "voice":
+            route = await self.runtime.voice_interruption(goal)
+            if route != "TASK":
+                self._pending_asr_elapsed_ms = None
+                if route in ("SIDE", "ACK") and not self.runtime.is_idle:
+                    await self.set_label("Working", detail="Action")
+                return
         self._watch_paused_by_escape = False
         self._consecutive_watch_noops = 0
         # If an early-action preparatory step from THIS utterance is nearly done, let it land cleanly
@@ -1186,7 +1193,7 @@ class SkydiveAppSession:
         self._tasks[tid] = rec
         await self.emit("task.updated", **rec)
         await self.set_label("Working", detail="Action")
-        await self.runtime.submit_text(goal, source=source, wait=False)
+        await self.runtime.submit_text(goal, source=source, wait=False, voice_checked=True)
 
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
@@ -1242,7 +1249,8 @@ class SkydiveAppSession:
                     self._early_attempt_count += 1
                     self._last_early_partial_len = cleaned_len
                     if self.runtime._state == "running":
-                        self.runtime.push_live_stream_update(speech=partial, frame=self.latest_app_frame)
+                        if getattr(self.runtime.llm, "agent", None) != "codex":
+                            self.runtime.push_live_stream_update(speech=partial, frame=self.latest_app_frame)
                     else:
                         async def _dispatch_early(p_text: str) -> None:
                             try:
@@ -1286,7 +1294,7 @@ class SkydiveAppSession:
                 if cued and self.runtime.cues.only_codewords(transcript):
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     transcript = ""
-                if transcript and not _is_voice_filler(transcript, answering=time.monotonic() - self.asked_at < 25):
+                if transcript and not _is_voice_filler(transcript, answering=self.runtime._state == "running" or time.monotonic() - self.asked_at < 25):
                     self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
                     await self.emit("live.transcript", role="user", text=transcript, final=True)
                     if cancel_gen == self._speech_cancel_gen:

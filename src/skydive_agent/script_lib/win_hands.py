@@ -136,7 +136,11 @@ def reflex_click(x, y):
         e._move_abs(back.x, back.y)
 
 
-def drag(points, seconds=0.3):
+def drag(points, seconds=0.3, *end):
+    if end:
+        if len(end) != 2:
+            raise TypeError("drag(points, seconds=0.3) or drag(x1, y1, x2, y2)")
+        points, seconds = [(points, seconds), end], 0.3
     _guard(*points[0])
     move(*points[0])
 

@@ -38,8 +38,14 @@ DEFAULTS = {
 LOOK = {"codex": "gpt-6-luna", "claude_code": "claude-haiku-5-5", "antigravity": "gemini-helium-low"}  # small and quick: yes or no
 BINARIES = {"codex": "codex", "claude_code": "claude", "antigravity": "agy"}
 SIGN_IN = {"codex": "codex login", "claude_code": "claude auth login", "antigravity": "agy login"}
-ROTATE_TOKENS = {"fast": 45_000, "smart": 120_000, "look": 9_000}
-FULL_SCREEN_EVERY = {"fast": 5, "smart": 12, "look": 1}  # in between only what changed (screen_diff.py)
+VOICE_PROMPT = """You handle a voice interruption while a desktop agent works. Treat each input independently, ignore previous examples. Classify the latest utterance by meaning in context, never by keywords. Return ONE line:
+HOLD: brief explanation for objection, alarm, stop, hesitation about what you're doing or request to justify before proceeding. Includes surprised "wait" or Estonian "oota" challenging an ongoing action, even phrased as a question.
+SIDE: brief answer for curiosity or status request that allows work to continue.
+ACK for pure praise, filler or noise.
+TASK for instructions, new preferences, a continuation, or a request that needs action. A stop request always takes precedence.
+If unsure whether the user objects choose HOLD. In SIDE/HOLD answer in user's language, under 24 words, from plan and evidence only. Distinguish plans from actual results. Don't invent progress, promise action or claim external processes stopped. No questions or tools."""
+ROTATE_TOKENS = {"fast": 45_000, "smart": 120_000, "look": 9_000, "voice": 4_000}
+FULL_SCREEN_EVERY = {"fast": 5, "smart": 12, "look": 1, "voice": 1}  # in between only what changed (screen_diff.py)
 CARRY_CHARS = 24_000
 CARRY_IMAGES = 2
 TURN_TIMEOUT_S = 90.0
@@ -705,7 +711,9 @@ class AgentAwareLLM(UnifiedDualModeLLM):
         provider = self.agent
         assert provider
         fast, smart = DEFAULTS[provider]
-        if name == "look":
+        if name == "voice":
+            model, effort = LOOK["codex"], "low"
+        elif name == "look":
             model, effort = self.cfg.agent_look_model or LOOK[provider], "low"
         elif name == "fast":
             model, effort = self.cfg.agent_fast_model or fast, self.cfg.agent_fast_effort
@@ -743,7 +751,7 @@ class AgentAwareLLM(UnifiedDualModeLLM):
         finally:
             with suppress(Exception):
                 await turn.aclose()
-            if name != "look":  # it runs beside the others
+            if name not in ("look", "voice"):  # it runs beside the others
                 self.last_usage = self._usage(lane)
 
     async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
@@ -757,6 +765,17 @@ class AgentAwareLLM(UnifiedDualModeLLM):
             if self.last_ttft_ms is None and text:
                 self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
             yield text
+
+    async def voice_intent(self, text: str, goal: str, plan: str) -> tuple[str, str]:
+        """Separate tool-free thread. Its responses never enter the action parser."""
+        payload = json.dumps(dict(turn=time.monotonic_ns(), goal=goal, plan=plan, utterance=text), ensure_ascii=False)
+        messages = [{"role": "system", "content": VOICE_PROMPT}, {"role": "user", "content": payload}]
+        raw = "".join([t async for t in self._run("voice", messages)]).strip()
+        kind, _, reply = raw.partition(":")
+        kind = kind.strip()
+        if kind in ("ACK", "TASK") or (kind in ("SIDE", "HOLD") and reply.strip()):
+            return kind, reply.strip()[:360]
+        raise AgentError("Unrecognized voice intent")
 
     async def look(self, question: str, jpeg: bytes) -> str:
         """One question about one picture, for a duty. The clock makes every question a new one for the thread."""
@@ -790,6 +809,9 @@ class AgentAwareLLM(UnifiedDualModeLLM):
         if self.agent:
             for name in ("fast", "smart"):
                 await (await self._lane(name)).warm(system + _NO_TOOLS)
+
+            if self.agent == "codex":
+                await (await self._lane("voice")).warm(VOICE_PROMPT + _NO_TOOLS)
 
     async def release_remote_session(self) -> None:
         lanes, self._lanes = list(self._lanes.values()), {}

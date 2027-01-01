@@ -415,8 +415,12 @@ def click(x, y, times=1, right=False, hold=0.003) -> None:
         _mouse(b, x, y, button, n)
 
 
-def drag(points, seconds=0.3) -> None:
+def drag(points, seconds=0.3, *end) -> None:
     """Drag through [(x, y), ...]."""
+    if end:
+        if len(end) != 2:
+            raise TypeError("drag(points, seconds=0.3) or drag(x1, y1, x2, y2)")
+        points, seconds = [(points, seconds), end], 0.3
     _check()
     _did(points[-1])
     (x, y), steps = points[0], max(2, int(seconds / 0.008))

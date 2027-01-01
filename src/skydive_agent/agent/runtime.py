@@ -231,6 +231,10 @@ class SkyDiveRuntime:
         self._current_goal: str | None = None
         self._state: str = "idle"
         self._cancel_event = asyncio.Event()
+        self._voice_clear = asyncio.Event()
+        self._voice_clear.set()
+        self._voice_lock = asyncio.Lock()
+        self._stop_generation = 0
         self._resume_event = asyncio.Event()
         self._resume_event.set()  # set = running; cleared = soft-paused while user is speaking
         self._last_reflection: ReflectionDecision | None = None
@@ -721,7 +725,51 @@ class SkyDiveRuntime:
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
 
+    async def voice_interruption(self, text: str) -> str:
+        """Return TASK to dispatch normally. Questions and acknowledgements preserve the live turn."""
+        generation = self._stop_generation
+        async with self._voice_lock:
+            if generation != self._stop_generation and self._open_goal is None:
+                return "STALE"
+            generation = self._stop_generation
+            goal = self._open_goal
+            if (not goal or self._state != "running" or getattr(self.llm, "agent", None) != "codex"
+                    or not hasattr(self.llm, "voice_intent")):
+                return "TASK"
+            self._voice_clear.clear()
+            started = time.monotonic()
+            try:
+                try:
+                    async with asyncio.timeout(6):
+                        kind, answer = await self.llm.voice_intent(text, goal.prompt()[:900], goal.plan[:600])
+                except Exception as exc:
+                    print(f"[VOICE] {type(exc).__name__}", flush=True)
+                    kind, answer = "HOLD", "I couldn't tell if you wanted me to continue. I've paused my next steps."
+                if generation != self._stop_generation or (self._open_goal is not goal and self._open_goal is not None):
+                    return "STALE"
+                print(f"[VOICE] {kind} {time.monotonic()-started:.3f}s", flush=True)
+                if kind == "TASK":
+                    return kind
+                self.history.log_user_input(text, source="voice_" + kind.lower())
+                if kind == "HOLD":
+                    goal.waiting = "user"
+                    goal.notes.append(text)
+                    await self.stop_current(reason="superseded_by_voice_hold")
+                    await self.tools.runner.stop_task(reflexes=True)
+                    goal.script = None
+                    goal.status, goal.plan_current = "paused", False
+                    goal.waiting = "user"
+                    self.upkeep.save()
+                if kind in ("SIDE", "HOLD"):
+                    await self._say(0, answer)
+                return kind
+            finally:
+                self._voice_clear.set()
+                if not self.vad.in_speech:
+                    self.set_soft_pause(False)
+
     async def stop_current(self, reason: str = "user_stop") -> None:
+        self._stop_generation += 1
         # Speech only interrupts: the goal stays open and its script keeps running until we know what was said.
         interrupted = reason.startswith("superseded_by_")
         if self._open_goal is not None and self._state == "running" and interrupted:
@@ -762,10 +810,15 @@ class SkyDiveRuntime:
         *,
         source: str = "text",
         wait: bool = True,
+        voice_checked: bool = False,
     ) -> dict[str, Any]:
         goal = text.strip()
         if not goal:
             raise ValueError("empty input text")
+        if source == "voice" and not voice_checked:
+            route = await self.voice_interruption(goal)
+            if route != "TASK":
+                return {"status": route.lower()}
 
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
@@ -995,6 +1048,8 @@ class SkyDiveRuntime:
         wait: bool = False,
     ) -> dict[str, Any]:
         """Proactively inspect a significant screen change ONLY when idle and user is silent."""
+        if not self._voice_clear.is_set() or (self._open_goal and self._open_goal.waiting == "user"):
+            return {"status": "skipped", "reason": "paused"}
         if (self._open_goal and self._open_goal.waiting == "scheduled"
                 and not self._active_watch_items and self.upkeep.has_work(self._open_goal)):
             return {"status": "skipped", "reason": "scheduled"}
@@ -1172,7 +1227,7 @@ class SkyDiveRuntime:
 
     async def _run_due_duties(self) -> None:
         goal = self._open_goal
-        if goal is None or not goal.duties or goal.waiting == "user":
+        if not self._voice_clear.is_set() or goal is None or not goal.duties or goal.waiting == "user":
             return
         async with self._duty_lock:
             for duty in list(goal.duties.values()):
@@ -1204,6 +1259,7 @@ class SkyDiveRuntime:
         """Do the bookkeeping lines at the top of a plan, and return the decision with the rest of it."""
         if not self.cfg.agent.allow_slow_bash:
             return decision
+        await self._voice_clear.wait()
         calls, rest = split_plan(decision.next_action_plan)
         for call in calls:
             if call.kind == "set_duty":
@@ -1310,6 +1366,7 @@ class SkyDiveRuntime:
             self.tools.screen = (self._latest_frame.width, self._latest_frame.height)
         if attached is None:
             assert call is not None
+            await self._voice_clear.wait()
             await self._emit("bash.started", step=step, command=call.body or f"{call.kind} {call.name}")
             begun = await self.tools.begin(call)
         else:
@@ -1705,6 +1762,7 @@ class SkyDiveRuntime:
                                 await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
                             except TimeoutError:
                                 self._resume_event.set()
+                        await self._voice_clear.wait()
                         if self._cancel_event.is_set():
                             continue
                         if early_partial and cmd.verb.lower() not in _EARLY_PARTIAL_SAFE_VERBS:
