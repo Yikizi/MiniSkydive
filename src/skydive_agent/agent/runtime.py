@@ -87,6 +87,19 @@ def _crop(jpeg: bytes, box: tuple[int, int, int, int] | None) -> bytes:
     return out.getvalue()
 
 
+def _comparison(previous: bytes, current: bytes) -> bytes:
+    """Keep the look model's single-picture interface. Earlier crop above current crop."""
+    with Image.open(io.BytesIO(previous)) as before, Image.open(io.BytesIO(current)) as after:
+        if before.size != after.size:
+            raise ValueError("screen size changed")
+        pair = Image.new("RGB", (before.width, before.height * 2 + 8))
+        pair.paste(before)
+        pair.paste(after, (0, before.height + 8))
+        out = io.BytesIO()
+        pair.save(out, "JPEG", quality=92)
+        return out.getvalue()
+
+
 @dataclass
 class Duty:
     """Something that has to keep happening while the goal is open, whatever the models are busy with."""
@@ -107,6 +120,9 @@ class Duty:
     yes_at: float = -1e9
     answer: str = ""
     helped: float = -1e9
+    notify: str = ""
+    previous: tuple[float, bytes] | None = None
+    notified: bool = False
 
     def describe(self) -> str:
         ago = time.monotonic() - self.last
@@ -1216,7 +1232,11 @@ class SkyDiveRuntime:
     def _set_duty(self, call: ToolCall, goal: OpenGoal) -> str:
         tool = parse_tool_call(call.body)
         commands: list[ActionCommand] = []
-        if tool is None:
+        notify = re.fullmatch(r'notify\s+"([^"]+)"', call.body, re.I)
+        if notify:
+            if not call.look or not notify[1].strip():
+                return "Duty notify needs a look question and message."
+        elif tool is None:
             for part in re.split(r"\s*&&\s*", call.body):
                 cmd = parse_action_line(part)
                 if cmd is None or cmd.verb in ("escalate", "done", "noop"):
@@ -1225,10 +1245,15 @@ class SkyDiveRuntime:
         elif tool.kind not in ("bash", "skill"):
             return f"Duty {call.name} NOT set: a duty is executor commands or one run_skill."
         goal.duties[call.name] = Duty(
-            call.name, call.every_s, call.body, commands, tool, _front_window(), line=call.line, look=call.look, at=call.at
+            call.name, call.every_s, call.body, commands, tool, _front_window(), line=call.line,
+            look=call.look, at=call.at, notify=notify[1].strip() if notify else "",
         )
+        if notify:
+            goal.duties[call.name].last = -1e9  # capture the baseline immediately
         self._ensure_duty_loop()
         self.upkeep.ensure()
+        if notify:
+            return f"Duty {call.name} compares frames every {call.every_s:g}s and alerts once per incident."
         asks = f", but only when a look at the screen says yes to {call.look!r}" if call.look else ""
         return f"Duty {call.name} is set, every {call.every_s:g}s{asks}, first in {call.every_s:g}s."
 
@@ -1257,14 +1282,32 @@ class SkyDiveRuntime:
             async with asyncio.timeout(15):
                 if duty.window and (now := await asyncio.to_thread(_front_window)) != duty.window:
                     duty.problem = f"{now[:60]!r} is in front instead of {duty.window[:60]!r}"
+                    duty.previous = None
                     duty.last = t0 - duty.every_s + 2
                     return
                 frame = await self._quiet_frame()
                 if frame is None:
                     raise RuntimeError("no picture of the screen")
                 jpeg = await asyncio.to_thread(_crop, frame.jpeg_bytes, duty.at)
-                said = (await self.llm.look(f"{duty.look}\nWhat is done on yes: {duty.body[:200]}", jpeg)).strip()  # type: ignore[attr-defined]
+                question = f"{duty.look}\nWhat is done on yes: {duty.body[:200]}"
+                if duty.notify:
+                    previous = duty.previous
+                    duty.last = time.monotonic()
+                    if previous and frame.ts <= previous[0]:
+                        duty.problem = "waiting for a fresh frame"
+                        return
+                    duty.previous = (frame.ts, jpeg)
+                    if previous is None:
+                        duty.problem = ""
+                        duty.answer = "baseline captured"
+                        return
+                    elapsed = frame.ts - previous[0]
+                    jpeg = await asyncio.to_thread(_comparison, previous[1], jpeg)
+                    question = (f"Top is earlier, bottom is now, {elapsed:.1f}s apart. "
+                                f"If the subject is missing or unreadable answer help. {duty.look}")
+                said = (await self.llm.look(question, jpeg)).strip()  # type: ignore[attr-defined]
         except Exception as exc:
+            duty.previous = None
             duty.problem = f"could not look: {str(exc)[:100] or type(exc).__name__}"
             duty.last = time.monotonic() - duty.every_s + 5
             return
@@ -1273,6 +1316,22 @@ class SkyDiveRuntime:
         words = re.findall(r"\b(yes|no|help)\b", said, re.I)
         meaning = words[-1].lower() if words else "help"  # it says what it sees first, then decides
         print(f"[DUTY] {duty.name} looked in {time.monotonic() - t0:.1f}s: {said[:100]}", flush=True)
+        if duty.notify:
+            goal = self._open_goal
+            if goal is None or goal.duties.get(duty.name) is not duty or goal.waiting == "user":
+                return
+            alert = meaning == "yes" and not duty.notified
+            if meaning != "help":
+                duty.notified = meaning == "yes"
+            else:
+                duty.problem = "comparison inconclusive"
+            self.history.trace("duty_comparison", name=duty.name, elapsed_s=round(elapsed, 2),
+                               answer=duty.answer, verdict=meaning, alerted=alert)
+            if alert:
+                duty.runs += 1
+                self.upkeep.due.append((f"{duty.name}: {duty.notify} ({duty.answer})", goal.text))
+                self.upkeep.ensure()
+            return
         if meaning == "yes":
             duty.yes_at = time.monotonic()
             return
@@ -1305,7 +1364,7 @@ class SkyDiveRuntime:
             return
         async with self._duty_lock:
             for duty in list(goal.duties.values()):
-                if time.monotonic() - duty.last < duty.every_s:
+                if duty.notify or time.monotonic() - duty.last < duty.every_s:
                     continue
                 if duty.look and time.monotonic() - duty.yes_at > 8:
                     continue  # nobody has said yes, or too long ago
