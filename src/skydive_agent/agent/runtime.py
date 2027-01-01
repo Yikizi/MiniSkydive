@@ -1194,6 +1194,9 @@ class SkyDiveRuntime:
     # ------------------------------------------------------------ core loop
     def _tools_note(self, *, planner: bool = False) -> str:
         memory = self._open_goal.memory_context() if planner and self._open_goal else ""
+        if planner:
+            memory += ("\nWhen an uncertain assumption would change your next decision, choose a metric first, "
+                       "run the smallest test that distinguishes the options, then use the result to decide.\n")
         if planner and self.cfg.agent.allow_slow_bash and getattr(self.llm, "agent", None) == "codex":
             memory += ('\nFor an independent question, start next_action_plan with a line `delegate "question"` '
                        'and continue other work. A one-level Astra fork sees this context and returns advice asynchronously. '
