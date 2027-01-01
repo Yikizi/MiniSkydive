@@ -74,10 +74,11 @@ class ActionResult:
 
 
 class ReflectionDecision(BaseModel):
-    """Strict 3-key JSON output produced by the post-action low-thinking reflection call."""
+    """Planner decision with optional public justification for the activity log."""
 
     task_completed: bool = Field(description="True if the user's goal is completely done.")
     should_continue: bool = Field(description="True if another fast-action step is needed.")
+    decision_note: str = ""
     next_action_plan: str = Field(
         default="",
         description="Concrete next-step plan (including any user-facing `say` reply) when should_continue is true; empty when complete.",

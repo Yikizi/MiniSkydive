@@ -207,6 +207,8 @@ class SkyDiveRuntime:
         self.executor: ActionExecutor = executor or self._build_default_executor()
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
         self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target(), coord_space=self.cfg.agent.coord_space), self.cfg.context)
+        if isinstance(self.llm, AgentAwareLLM):
+            self.llm.trace = self.history.trace
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
@@ -233,6 +235,8 @@ class SkyDiveRuntime:
         self._cancel_event = asyncio.Event()
         self._voice_clear = asyncio.Event()
         self._voice_clear.set()
+        # Only serialize replacing the driver, never the work itself.
+        self._driver_lock = asyncio.Lock()
         self._voice_lock = asyncio.Lock()
         self._stop_generation = 0
         self._resume_event = asyncio.Event()
@@ -747,6 +751,7 @@ class SkyDiveRuntime:
                     kind, answer = "HOLD", "I couldn't tell if you wanted me to continue. I've paused my next steps."
                 if generation != self._stop_generation or (self._open_goal is not goal and self._open_goal is not None):
                     return "STALE"
+                self.history.trace("voice_route", route=kind, elapsed_ms=round((time.monotonic()-started)*1000))
                 print(f"[VOICE] {kind} {time.monotonic()-started:.3f}s", flush=True)
                 if kind == "TASK":
                     return kind
@@ -769,6 +774,11 @@ class SkyDiveRuntime:
                     self.set_soft_pause(False)
 
     async def stop_current(self, reason: str = "user_stop") -> None:
+        async with self._driver_lock:
+            await self._stop_locked(reason)
+
+    async def _stop_locked(self, reason: str) -> None:
+        self.history.trace("driver_stop", reason=reason, state=self._state)
         self._stop_generation += 1
         # Speech only interrupts: the goal stays open and its script keeps running until we know what was said.
         interrupted = reason.startswith("superseded_by_")
@@ -820,12 +830,21 @@ class SkyDiveRuntime:
             if route != "TASK":
                 return {"status": route.lower()}
 
+        async with self._driver_lock:
+            previous = self._active_task
+            result = await self._submit_text_locked(goal, source)
+            launched = self._active_task
+        if wait and launched is not None and launched is not previous:
+            return await launched
+        return result
+
+    async def _submit_text_locked(self, goal: str, source: str) -> dict[str, Any]:
         if self._prefill_task is not None and not self._prefill_task.done():
             self._prefill_task.cancel()
             await asyncio.gather(self._prefill_task, return_exceptions=True)
             self._prefill_task = None
         if self._active_task is not None and not self._active_task.done():
-            await self.stop_current(reason="superseded_by_new_input")
+            await self._stop_locked(reason="superseded_by_new_input")
 
         self._cancel_event.clear()
         self._resume_event.set()
@@ -850,9 +869,8 @@ class SkyDiveRuntime:
         self._state = "running"
         self.history.log_user_input(goal, source=source)
         await self._emit("input.accepted", source=source, text=goal)
+        self.history.trace("driver_start", source=source, carrying=carry is not None)
         self._active_task = asyncio.create_task(self._run_goal(goal, source=source, carry=carry))
-        if wait:
-            return await self._active_task
         return {"status": "started", "goal": goal, "source": source}
 
     async def submit_partial_speech(
@@ -868,6 +886,17 @@ class SkyDiveRuntime:
         2) Otherwise runs a fast LLM speculative step (reusing fresh cached frame to avoid re-upload).
         3) If an earlier LLM partial is still running, queues the newest partial instead of dropping it.
         """
+        async with self._driver_lock:
+            previous = self._active_task
+            result = await self._submit_partial_speech_locked(partial_text, allow_instant_match)
+            launched = self._active_task
+        if wait and launched is not None and launched is not previous:
+            return await launched
+        return result
+
+    async def _submit_partial_speech_locked(self, partial_text: str, allow_instant_match: bool) -> dict[str, Any]:
+        if self._state == "running":
+            return {"status": "skipped", "reason": "active_driver"}
         text = partial_text.strip()
         if not self.cfg.agent.early_action_on_partial or not text:
             return {"status": "skipped", "reason": "disabled_or_empty"}
@@ -886,7 +915,7 @@ class SkyDiveRuntime:
             self._early_instant_history.add(sig)
             self._pending_partial_text = None
             if self._active_task is not None and not self._active_task.done() and self._state == "early_acting":
-                await self.stop_current(reason="superseded_by_instant_partial")
+                await self._stop_locked(reason="superseded_by_instant_partial")
             self.history.log_user_input(text, source="voice_partial")
             await self._emit("action.emit", step=1, raw=instant_cmd.raw, verb=instant_cmd.verb, args=instant_cmd.args)
             res = await self.executor.execute(instant_cmd, self._latest_frame)
@@ -916,19 +945,18 @@ class SkyDiveRuntime:
             await asyncio.gather(self._prefill_task, return_exceptions=True)
             self._prefill_task = None
         if self._active_task is not None and not self._active_task.done():
-            await self.stop_current(reason="superseded_by_partial_speech")
+            await self._stop_locked(reason="superseded_by_partial_speech")
 
         self._cancel_event.clear()
         self._resume_event.set()
         self._pending_partial_text = None
         self._current_goal = f"[partial] {text}"
         self._state = "early_acting"
+        self.history.trace("driver_start", source="voice_partial")
         self.history.log_user_input(text, source="voice_partial")
         self._active_task = asyncio.create_task(
             self._run_goal(text, source="voice_partial", early_partial=True)
         )
-        if wait:
-            return await self._active_task
         return {"status": "early_started", "partial": text}
 
     def _ingest_live_frame(self, frame: ScreenFrame, *, label: str) -> ScreenFrame:
@@ -1048,6 +1076,15 @@ class SkyDiveRuntime:
         wait: bool = False,
     ) -> dict[str, Any]:
         """Proactively inspect a significant screen change ONLY when idle and user is silent."""
+        async with self._driver_lock:
+            previous = self._active_task
+            result = await self._submit_screen_watch_locked(frame, change_ratio)
+            launched = self._active_task
+        if wait and launched is not None and launched is not previous:
+            return await launched
+        return result
+
+    async def _submit_screen_watch_locked(self, frame: ScreenFrame, change_ratio: float) -> dict[str, Any]:
         if not self._voice_clear.is_set() or (self._open_goal and self._open_goal.waiting == "user"):
             return {"status": "skipped", "reason": "paused"}
         if (self._open_goal and self._open_goal.waiting == "scheduled"
@@ -1065,6 +1102,7 @@ class SkyDiveRuntime:
         self._resume_event.set()
         self._current_goal = "[proactive screen watch]"
         self._state = "watching"
+        self.history.trace("driver_start", source="screen_watch")
         self._active_task = asyncio.create_task(
             self._run_goal(
                 "Observe screen change and assist proactively only if needed",
@@ -1074,8 +1112,6 @@ class SkyDiveRuntime:
                 change_ratio=change_ratio,
             )
         )
-        if wait:
-            return await self._active_task
         return {"status": "watching", "change_ratio": round(change_ratio, 4)}
 
     def _schedule_background_prefill(self) -> None:
@@ -2570,6 +2606,7 @@ class SkyDiveRuntime:
                 "context": self.memory.stats(),
             }
         finally:
+            self.history.trace("driver_end", source=source, cancelled=self._cancel_event.is_set(), state=self._state)
             self.timing.save()
             if bg_check is not None:
                 bg_check.cancel()

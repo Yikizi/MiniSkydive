@@ -584,6 +584,8 @@ class SkydiveAppSession:
         self._audio_logged_nonzero: bool = False
         self._asr_tasks: set[asyncio.Task[Any]] = set()
         self._asr_in_flight: int = 0
+        self._speech_parts: list[str | None] = []
+        self._input_lock = asyncio.Lock()
         self._utterance_gen: int = 0
         self._speech_cancel_gen: int = 0
         self._early_dispatch_tasks: set[asyncio.Task[Any]] = set()
@@ -1129,6 +1131,10 @@ class SkydiveAppSession:
             pass
 
     async def _start_task(self, text: str, *, source: str) -> None:
+        async with self._input_lock:
+            await self._start_input(text, source=source)
+
+    async def _start_input(self, text: str, *, source: str) -> None:
         goal = text.strip()
         if not goal:
             return
@@ -1202,6 +1208,7 @@ class SkydiveAppSession:
         self._partial_asr_task = None
 
     def _discard_pending_speech(self) -> None:
+        self._speech_parts = []
         self._speech_cancel_gen += 1
         self._utterance_gen += 1
         self._cancel_partial_asr()
@@ -1229,6 +1236,8 @@ class SkydiveAppSession:
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
 
+                if self._speech_parts or getattr(self.runtime.llm, "agent", None) == "codex":
+                    return  # Show partials, but never start a second driver from provisional text.
                 if cued:
                     return  # it is done already; the rest waits for the whole sentence
                 cleaned_len = len(partial.strip("。，！？,.!?…~～、 "))
@@ -1278,43 +1287,59 @@ class SkydiveAppSession:
         t = asyncio.create_task(_run_partial())
         self._partial_asr_task = t
 
-    def _spawn_asr_job(self, pcm16k: bytes) -> None:
+    def _spawn_asr_job(self, pcm16k: bytes, *, continuous: bool = False) -> None:
         self._asr_in_flight += 1
         heard = self._cues_heard
         cancel_gen = self._speech_cancel_gen
 
+        # Reserve order before parallel transcription. A breath is not a command boundary.
+        parts = self._speech_parts if continuous else []
+        slot = len(parts)
+        parts.append(None)
+        ended = time.monotonic()
+
         async def _run() -> None:
             try:
-                asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
-                if cancel_gen != self._speech_cancel_gen:
-                    return
-                transcript = asr_ev.text.strip()
-                print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
-                cued = self.runtime.cues.hear(transcript, heard)
-                if cued and self.runtime.cues.only_codewords(transcript):
-                    await self.emit("live.transcript", role="user", text=transcript, final=True)
-                    transcript = ""
-                if transcript and not _is_voice_filler(transcript, answering=self.runtime._state == "running" or time.monotonic() - self.asked_at < 25):
-                    self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
-                    await self.emit("live.transcript", role="user", text=transcript, final=True)
-                    if cancel_gen == self._speech_cancel_gen:
-                        await self._start_task(transcript, source="voice")
-                else:
+                try:
+                    asr_ev = await self.runtime.asr.transcribe(pcm16k, 16000)
+                    if cancel_gen != self._speech_cancel_gen:
+                        return
+                    transcript = asr_ev.text.strip()
+                    print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
+                    cued = self.runtime.cues.hear(transcript, heard)
+                    answering = self.runtime._state == "running" or time.monotonic() - self.asked_at < 25
                     if transcript:
-                        print(f"[ASR] Ignored filler noise: {transcript!r}", flush=True)
-                    self.runtime.set_soft_pause(False)
-                    await self.set_label("Listening" if self.live_on else "Idle")
+                        await self.emit("live.transcript", role="user", text=transcript, final=True)
+                    ignore = (cued and self.runtime.cues.only_codewords(transcript)) or _is_voice_filler(transcript, answering=answering)
+                    self.runtime.history.trace("speech_final", duration_ms=round(len(pcm16k)/32),
+                                               asr_ms=round(asr_ev.elapsed_ms), ignored=bool(ignore))
+                    self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
+                    if continuous:
+                        # Overlap the extra silence margin with ASR instead of delaying every command.
+                        await asyncio.sleep(max(0, ended + 0.30 - time.monotonic()))
+                    parts[slot] = "" if ignore else transcript
+                except Exception:
+                    if continuous and self._speech_parts is parts:
+                        self._speech_parts = []
+                    raise
+                if (cancel_gen == self._speech_cancel_gen and None not in parts
+                        and (not continuous or not self.runtime.vad.in_speech)):
+                    if continuous:
+                        self._speech_parts = []
+                    text = " ".join(part for part in parts if part)
+                    self.runtime.history.trace("speech_commit", segments=len(parts), chars=len(text))
+                    if text:
+                        await self._start_task(text, source="voice")
+                    else:
+                        self.runtime.set_soft_pause(False)
+                        await self.set_label("Listening" if self.live_on else "Idle")
             except Exception as exc:
                 if cancel_gen != self._speech_cancel_gen:
                     return
-                self.runtime.set_soft_pause(False)
+                if not self.runtime.vad.in_speech:
+                    self.runtime.set_soft_pause(False)
                 print(f"[ASR ERROR] {exc}", flush=True)
-                await self.emit(
-                    "error",
-                    code="audio",
-                    message=f"Voice transcription unavailable: {str(exc)[:100]}",
-                )
-                await self.set_label("Listening" if self.live_on else "Idle")
+                await self.emit("error", code="audio", message=f"Voice input unavailable: {str(exc)[:100]}")
 
         def done(task: asyncio.Task[Any]) -> None:
             self._asr_tasks.discard(task)
@@ -1395,6 +1420,8 @@ class SkydiveAppSession:
                         self._last_early_partial_len = 0
                         self._utterance_emitted_ink = False
                         self._cancel_partial_asr()
+                        self.runtime.history.trace("speech_start", probability=ev.speech_prob,
+                                                   pending_segments=len(self._speech_parts))
                         print(f"[VAD] speech_start prob={ev.speech_prob}", flush=True)
                         # Instantly soft-pause pending GUI clicks (both user tasks and proactive screen watch!)
                         if self.runtime._state in ("running", "watching"):
@@ -1406,9 +1433,11 @@ class SkydiveAppSession:
                     elif ev.kind == "speech_end":
                         self._utterance_gen += 1
                         self._cancel_partial_asr()
+                        self.runtime.history.trace("speech_end", duration_ms=round(ev.duration_ms),
+                                                   hangover_ms=self.runtime.cfg.vad.hangover_ms)
                         print(f"[VAD] speech_end duration={ev.duration_ms:.0f}ms bytes={len(ev.pcm)}", flush=True)
                         await self.emit("live.activity", who="user", active=False)
-                        self._spawn_asr_job(ev.pcm)
+                        self._spawn_asr_job(ev.pcm, continuous=True)
             else:
                 if len(self._ptt_audio) + len(payload) <= 24000 * 2 * 120:
                     self._ptt_audio.extend(payload)

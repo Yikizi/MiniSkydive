@@ -495,6 +495,13 @@ class HistoryStore:
         with self.history_path.open("a", encoding="utf-8") as fh:
             fh.write(line.rstrip("\n") + "\n")
 
+    def trace(self, kind: str, **fields: Any) -> None:
+        """Diagnostic events must never interrupt the driver."""
+        try:
+            self._append_event(kind, **fields)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"[TRACE] {kind}: {type(exc).__name__}", flush=True)
+
     def _append_event(self, kind: str, *, ts: float | None = None, **fields: Any) -> None:
         self._event_seq += 1
         t = ts if ts is not None else time.time()
@@ -702,9 +709,6 @@ class HistoryStore:
     ) -> None:
         payload = json.dumps(decision.model_dump(), ensure_ascii=False)
         self._append_line(f"[{format_ts()}] [LOW_THINK_REFLECT step={step} {elapsed_ms:.1f}ms] {payload}")
-        if reasoning_preview:
-            compact = reasoning_preview.replace("\n", " ").strip()[:240]
-            self._append_line(f"  - low_think_summary: {compact}")
         self._append_event(
             "reflection",
             step=step,

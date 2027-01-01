@@ -31,6 +31,7 @@ def test_voice_route(tmp_path, route):
         goal = rt._open_goal
         rt.set_soft_pause(True)
         app = object.__new__(SkydiveAppSession)
+        app._input_lock = asyncio.Lock()
         app.runtime = rt
         app.interrupt_tts = app.set_label = AsyncMock()
         if route == "TASK":

@@ -446,22 +446,43 @@ class Lane:
 
     async def turn(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
         system = _split(messages[0])[0] if messages and messages[0].get("role") == "system" else ""
+        queued = time.monotonic()
         async with self._lock:
-            fresh = await self._ensure(system + _NO_TOOLS)
-            parts, keys = self.seen.delta(messages, fresh=fresh)
-            reply: list[str] = []
-            self._busy = True
+            acquired = time.monotonic()
+            first = None
+            outcome = "cancelled"
+            self.reported_usage = None
             try:
+                fresh = await self._ensure(system + _NO_TOOLS)
+                # _ensure may drain a previous interrupted request.
+                self.reported_usage = None
+                parts, keys = self.seen.delta(messages, fresh=fresh)
+                reply: list[str] = []
+                self._busy = True
                 await self.begin(parts)
                 self.seen.keys |= keys
                 async for text in self.read():
+                    if first is None and text:
+                        first = round((time.monotonic() - acquired) * 1000)
                     reply.append(text)
                     yield text
                 self._busy = False
                 self.seen.answered(messages, "".join(reply))
+                outcome = "completed"
             except AgentError:
-                await self.close()  # the next turn starts a clean thread
+                outcome = "error"
+                await self.close()
                 raise
+            except Exception:
+                outcome = "error"
+                raise
+            finally:
+                if trace := getattr(self, "trace", None):
+                    trace("model_call", lane=self.name, provider=self.provider, model=self.model,
+                          effort=self.effort, outcome=outcome, queue_ms=round((acquired-queued)*1000),
+                          elapsed_ms=round((time.monotonic()-acquired)*1000), first_text_ms=first,
+                          usage=self.reported_usage)
+
 
 
 def _data_url(url: str) -> tuple[str, str]:
@@ -538,6 +559,11 @@ class CodexLane(Lane):
                 yield str(p.get("delta") or "")
             elif method == "thread/tokenUsage/updated":
                 last = (p.get("tokenUsage") or {}).get("last") or {}
+                if p.get("turnId") and p["turnId"] != self.turn_id:
+                    continue
+                self.reported_usage = {k: last.get(k) for k in (
+                    "inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"
+                )} if last else None
                 self.tokens = last.get("inputTokens") or self.tokens
                 self.cached = last.get("cachedInputTokens") or 0
                 self.output = last.get("outputTokens") or 0
@@ -726,6 +752,7 @@ class AgentAwareLLM(UnifiedDualModeLLM):
             lane = None
         if lane is None:
             lane = self._lanes[name] = LANES[provider](provider, name, model, effort)
+        lane.trace = getattr(self, "trace", None)
         lane.priority = name != "smart" or self.cfg.agent_smart_priority
         if not self.cfg.agent_screen_diffs:
             lane.canvas = None
