@@ -522,6 +522,21 @@ def _session_task_id(payload: dict[str, Any]) -> str | None:
     return f"{session}/{tid}" if session else str(tid)
 
 
+def select_microphone(sd):
+    """Use a named input if requested or avoid virtual VR inputs when a HyperX headset is present."""
+    preferred = os.getenv("MINISKYDIVE_MIC", "").strip().lower()
+    try:
+        if not preferred:
+            default = sd.query_devices(kind="input")["name"].lower()
+            if "oculus" not in default and "steam streaming" not in default:
+                return None
+            preferred = "hyperx"
+        return next((i for i, d in enumerate(sd.query_devices())
+                     if d["max_input_channels"] and preferred in d["name"].lower()), None)
+    except Exception:
+        return None
+
+
 class MiniSkydiveWindowsClient(RichWindowsUIMixin):
     def __init__(
         self,
@@ -566,7 +581,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         self._live_state_event: asyncio.Event | None = None
         self.stop_flag = threading.Event()
 
-        self.live_on = True
+        self.live_on = os.getenv("MINISKYDIVE_MIC_ON", "1") == "1"
         self.task_active = False
         self.status_label = "Connecting"
         self.executor = WindowsExecutor(coord_space="pixel", display_target=self.display_target)
@@ -713,7 +728,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
 
         self.mic_btn = tk.Button(
             bar,
-            text="● Mic ON",
+            text="● Mic ON" if self.live_on else "○ Mic OFF",
             command=self._toggle_mic,
             bg="#4F46E5",
             fg="#FFFFFF",
@@ -2244,6 +2259,7 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                         pass
                                 continue
 
+                            device = select_microphone(sd)
                             audio_q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=48)
 
                             def cb(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
@@ -2261,14 +2277,34 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                     break
                                 try:
                                     blk = max(256, int(round(rate_try * 0.04)))
-                                    with sd.RawInputStream(samplerate=rate_try, blocksize=blk, channels=1, dtype="int16", callback=cb):
+                                    with sd.RawInputStream(device=device, samplerate=rate_try, blocksize=blk, channels=1, dtype="int16", callback=cb):
+                                        if hasattr(sd, "query_devices"):
+                                            print("[WIN-AUDIO]", sd.query_devices(device, "input")["name"], rate_try, flush=True)
+                                        last_audio = time.monotonic()
+                                        last_report = last_audio
+                                        peak = 0
                                         opened_rate = rate_try
                                         warned_unavailable = False
                                         while self.live_on and not self.stop_flag.is_set():
                                             try:
                                                 pcm = await asyncio.wait_for(audio_q.get(), timeout=0.12)
                                             except TimeoutError:
+                                                if time.monotonic()-last_audio > 1.5:
+                                                    print("[WIN-AUDIO] stalled, reopening",flush=True)
+                                                    break
                                                 continue
+                                            if pcm.strip(b"\x00"):
+                                                last_audio=time.monotonic()
+                                            elif time.monotonic()-last_audio > 4:
+                                                print("[WIN-AUDIO] digital silence, reopening",flush=True)
+                                                await asyncio.sleep(.2)
+                                                break
+                                            if os.getenv("MINISKYDIVE_AUDIO_DIAG"):
+                                                peak=max(peak,max(map(abs,memoryview(pcm).cast("h")),default=0))
+                                                if time.monotonic()-last_report>3:
+                                                    print("[WIN-AUDIO] peak",peak,flush=True)
+                                                    peak=0
+                                                    last_report=time.monotonic()
                                             if not self.live_on:
                                                 break
                                             if opened_rate != 24000:
@@ -2434,6 +2470,9 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
         net_thread = threading.Thread(target=lambda: asyncio.run(self._network_main()), daemon=True)
         net_thread.start()
         self._tick_after_id = self.root.after(40, self._ui_tick)
+        if sys.platform == "win32" and hasattr(self.root, "tk"):
+            import desktop_keys
+            self.root.after(0, desktop_keys.install, self)
         self.root.mainloop()
         self.stop_flag.set()
 

@@ -372,4 +372,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.agent.adb_serial = v.strip()
     if v := os.environ.get("SKYDIVE_ADB_PATH"):
         cfg.agent.adb_path = v.strip()
+    if sys.platform == "win32" and cfg.asr.mode == "parakeet":
+        cfg.asr.mode = "local"
+        cfg.asr.local_profile = "whisper-small"
     return cfg

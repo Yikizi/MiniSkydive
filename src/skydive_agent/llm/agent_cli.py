@@ -12,6 +12,7 @@ thread grows past its token limit, a new one starts from the text so far and the
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import base64
 import hashlib
 import json
@@ -82,6 +83,10 @@ def is_agent(dialect: str) -> bool:
 
 def _bin_dirs() -> list[str]:
     home = Path.home()
+    if sys.platform == "win32":
+        bins = Path(os.environ["LOCALAPPDATA"]) / "OpenAI/Codex/bin"
+        found = sorted(bins.glob("*/codex.exe"), key=lambda f: f.stat().st_mtime, reverse=True)
+        return [str(f.parent) for f in found] + os.get_exec_path()
     return [str(home / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
 
 
@@ -144,6 +149,8 @@ def codex_home() -> Path | None:
 def child_env() -> dict[str, str]:
     """No API keys: the tools must use the user's own sign-in, and the app's tokens are not theirs to see."""
     env = {k: v for k, v in os.environ.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    if sys.platform == "win32":
+        env.update({k:v for k,v in os.environ.items() if k in {"SYSTEMROOT","USERPROFILE","LOCALAPPDATA","APPDATA","TEMP","TMP","PATHEXT","COMSPEC","WINDIR","USERNAME"}})
     env["PATH"] = os.pathsep.join(_bin_dirs())
     if home := codex_home():
         env["CODEX_HOME"] = str(home)
@@ -152,7 +159,7 @@ def child_env() -> dict[str, str]:
 
 async def _output(*argv: str, timeout: float = 20) -> str:
     p = await asyncio.create_subprocess_exec(
-        *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        *argv, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, env=child_env(), cwd=str(Path.home()),
     )
     try:
@@ -258,7 +265,8 @@ class Child:
 
     async def start(self) -> None:
         self.proc = await asyncio.create_subprocess_exec(
-            *self.argv, cwd=self.cwd, env=child_env(), limit=LINE_LIMIT, start_new_session=True,
+            *self.argv, cwd=self.cwd, env=child_env(), limit=LINE_LIMIT, start_new_session=sys.platform != "win32",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         self._tasks = [asyncio.create_task(self._read()), asyncio.create_task(self._read_err())]

@@ -94,7 +94,7 @@ def _signal_group(pid: int, sig: int) -> bool:
     """Signal a process and its children. False when nothing is left."""
     if sys.platform == "win32":
         with suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=5)
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
         return False
     try:
         os.killpg(pid, sig)
@@ -108,6 +108,7 @@ class ScriptRunner:
         self._scripts: list[Script] = []
         self._count = 0
         self.warm: WarmPython | None = None  # a Python that is already loaded, for scripts that use $PY
+        self.winwarm = None
         self._leftover: set[int] = set()  # groups whose shell ended while a child it started did not
 
     async def start(
@@ -127,11 +128,21 @@ class ScriptRunner:
     ) -> Script:
         self._count += 1
         script = Script(name or f"script-{self._count}", command, keep, background, limit_s, skill, hands, reflex)
+        if sys.platform=="win32" and env:
+            from .win_warm import WinWarm,source
+            code=json.loads(env.pop("REFLEX_SPEC")) if reflex else source(command)
+            if code is not None:
+                self.winwarm=self.winwarm or WinWarm()
+                script.proc=await self.winwarm.run(code,env,cwd)
+                self._scripts=[s for s in self._scripts if s.running or not s.reported][-20:]
+                self._scripts.append(script)
+                script.watcher=asyncio.create_task(self._watch(script))
+                return script
         if self.warm is not None and env and uses_py:
             script.spare = self.warm.take(env)
             if script.spare is not None:
                 env = {**env, "HANDS_SPARE": script.spare.path}
-        group = {} if sys.platform == "win32" else {"start_new_session": True}
+        group = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {"start_new_session": True}
         script.proc = await asyncio.create_subprocess_shell(
             command,
             cwd=str(cwd),
@@ -213,6 +224,8 @@ class ScriptRunner:
     async def stop_all(self) -> list[str]:
         await self.stop_task()
         names = await self.stop(list(self._scripts))
+        if self.winwarm:
+            await self.winwarm.close()
         if self.warm is not None:
             await self.warm.close()
         return names
@@ -473,6 +486,10 @@ class ScriptTools:
     def warm_up(self) -> None:
         """Have a Python loaded before the first script asks for it."""
         env = self._env()
+        if sys.platform=="win32":
+            from .win_warm import WinWarm
+            self.runner.winwarm=self.runner.winwarm or WinWarm()
+            self.runner.winwarm.prepare()
         if sys.platform == "darwin" and "HANDS_LIB" in env:
             self.runner.warm = self.runner.warm or WarmPython()
             self.runner.warm.prepare(env)
@@ -481,7 +498,10 @@ class ScriptTools:
         """`$PY` with `hands` importable, in the coordinates of the screenshots."""
         lib = str(Path(__file__).resolve().parent.parent / "script_lib")
         env = {"PY": sys.executable, "PYTHONPATH": lib, "PYTHONDONTWRITEBYTECODE": "1"}
-        if os.access(f"{lib}/python", os.X_OK):
+        if sys.platform=="win32":
+            env["PATH"]=str(Path(sys.executable).parent)+os.pathsep+os.environ.get("PATH","")
+            env["PY"]=str(Path(sys.executable).with_name("python.exe"))
+        elif os.access(f"{lib}/python", os.X_OK):
             env |= {"PY": f"{lib}/python", "HANDS_PYTHON": sys.executable, "HANDS_LIB": lib}
         if self.screen[0]:
             env["HANDS_W"], env["HANDS_H"] = str(self.screen[0]), str(self.screen[1])
@@ -549,6 +569,9 @@ class ScriptTools:
         if self.feed and (feed := await self.feed.start(*self.screen)):
             env["HANDS_FEED"] = feed
         command = f"exec {shlex.quote(env['PY'])} {shlex.quote(env['PYTHONPATH'] + '/reflex.py')} {shlex.quote(json.dumps(spec))}"
+        if sys.platform=="win32":
+            env["REFLEX_SPEC"]=json.dumps(spec)
+            command="set_reflex "+name
         what = f"when ({m[2]},{m[3]}) {'is no longer' if spec['gone'] else 'is'} {m[5]}: {m[7].strip()[:80]}"
         script = await self.runner.start(
             command, cwd=self.cwd, name=name, keep=True, background=True, limit_s=REFLEX_LIMIT_S, env=env, reflex=what, uses_py=True,

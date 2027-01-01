@@ -7,8 +7,12 @@ import sys
 import threading
 import time
 
-import hands
-import Quartz as Q
+if sys.platform == "win32":
+    import win_hands as hands
+    sys.modules["hands"] = hands
+else:
+    import hands
+    import Quartz as Q
 from hands import frames, front, near
 
 r = json.loads(sys.argv[1])
@@ -28,7 +32,11 @@ def act():
     if r.get("dry"):
         return
     for verb, *args in r["do"]:
-        if verb == "click":
+        if sys.platform=="win32":
+            if not hands.active(): return
+            if verb=="click": hands.reflex_click(*args)
+            else: hands.key(args[0],hold=.02)
+        elif verb == "click":
             back = Q.CGEventGetLocation(Q.CGEventCreate(None))
             hands._mouse(Q.kCGEventLeftMouseDown, *args)
             time.sleep(0.02)
@@ -48,7 +56,7 @@ while True:
             hit = near(hands.np.median(a.reshape(-1, 3), axis=0), r["color"], r["tol"]) != r["gone"]
             if not hit:
                 armed = True
-            elif at_home.is_set() and (armed or time.time() - last > 0.8):  # still there: the page may not have been ready
+            elif (hands.active() if sys.platform=="win32" else at_home.is_set()) and (armed or time.time() - last > 0.8):  # still there: the page may not have been ready
                 act()
                 last = time.time()
                 print(f"fired {'again' if not armed else f'{1000 * (last - t):.0f} ms after the cue'}", flush=True)

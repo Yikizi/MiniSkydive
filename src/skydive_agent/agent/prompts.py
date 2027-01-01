@@ -13,6 +13,7 @@ from ..actions.executor import normalize_device_target
 # `run_bash` executes on the machine running MiniSkydive (not the controlled device), through
 # `cmd.exe` on Windows hosts. Only Windows hosts get this hint, so other hosts keep their prompt unchanged.
 _WINDOWS_RUN_BASH_HINT = (
+    """ On Windows prefer set_reflex for color triggers. For local automation use run_bash[hands] $PY -c "from hands import *; print(hexat(640,400))" or $PY - <<'PY' with a Python body and final PY on its own line. Windows hands supports screen, pixel, hexat, find, frames, wait_color, wait_change, move, click, key, write, scroll, drag, front, follow in screenshot coordinates. Inspect colors before setting triggers. Keep the game foreground. """
     " On this Windows host it runs through `cmd.exe`: use cmd syntax (`dir`, `type`, `copy`) "
     "instead of POSIX tools (`ls`, `cat`), and do not wrap the command in `cmd /c`."
 )
