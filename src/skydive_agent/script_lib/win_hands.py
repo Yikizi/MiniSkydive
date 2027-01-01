@@ -137,13 +137,15 @@ def reflex_click(x, y):
 
 
 def drag(points, seconds=0.3):
-    down(*points[0])
-    try:
-        for pos in points[1:]:
-            _sleep(seconds / max(1, len(points) - 1))
-            move(*pos)
-    finally:
-        _btn(4)
+    _guard(*points[0])
+    move(*points[0])
+
+    def button(flag):
+        if flag == win.MOUSEEVENTF_LEFTDOWN:
+            _guard(*points[0])
+        _btn(flag)
+
+    win.drag_gesture(points, move, button, seconds)
 
 
 def scroll(dy, dx=0):

@@ -1056,6 +1056,25 @@ def normalize_to_win32_absolute(
     return (max(0, min(65535, ax)), max(0, min(65535, ay)))
 
 
+def drag_gesture(points, move, button, seconds=0.18):
+    """Pointer is already at the start. Give frame-polled apps distinct press and drop frames."""
+    time.sleep(0.04)
+    button(MOUSEEVENTF_LEFTDOWN)
+    try:
+        time.sleep(0.06)
+        segment = max(0.0, seconds) / max(1, len(points) - 1)
+        steps = max(1, math.ceil(segment / 0.01))
+        for (x, y), (tx, ty) in zip(points, points[1:]):
+            for i in range(1, steps + 1):
+                t = i / steps
+                t = t * t * (3 - 2 * t)
+                move(round(x + (tx - x) * t), round(y + (ty - y) * t))
+                time.sleep(segment / steps)
+        time.sleep(0.04)
+    finally:
+        button(MOUSEEVENTF_LEFTUP)
+
+
 def scroll_pixels_to_ticks(delta_pixels: int) -> int:
     """Convert a protocol pixel scroll delta into Windows wheel notches (1..20).
 
@@ -1272,19 +1291,8 @@ class WindowsExecutor:
             x2, y2 = _pt(cmd.args["x2"], cmd.args["y2"])
             _guard_uipi(x1, y1)
             self._move_abs(x1, y1)
-            time.sleep(0.015)
-            self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
-            try:
-                steps = 14
-                for i in range(1, steps + 1):
-                    t = i / float(steps)
-                    ix = int(round(x1 + (x2 - x1) * t))
-                    iy = int(round(y1 + (y2 - y1) * t))
-                    ax, ay = normalize_to_win32_absolute(ix, iy, vbounds)
-                    self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
-                    time.sleep(0.01)
-            finally:
-                self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
+            drag_gesture([(x1, y1), (x2, y2)], self._move_abs,
+                         lambda flag: self._send_inputs([self._mouse_input(flag)]))
             return
 
         if verb in ("stroke", "circle", "ellipse"):
