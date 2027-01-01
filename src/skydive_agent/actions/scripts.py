@@ -399,6 +399,8 @@ def _options(text: str) -> dict[str, Any]:
 def parse_tool_call(plan: str) -> ToolCall | None:
     text = (plan or "").strip()
     opts: dict[str, Any] = {}
+    if m := re.fullmatch(r'delegate\s+"(.+)"', text, re.I):
+        return ToolCall("delegate", body=m[1].strip()) if m[1].strip() else None
     if m := _RUN.match(text):
         opts = _options(m.group(2))
         text = f"{m.group(1)} {m.group(3)}"
@@ -449,7 +451,7 @@ def split_plan(plan: str) -> tuple[list[ToolCall], str]:
     lines = (plan or "").strip().splitlines()
     calls: list[ToolCall] = []
     while lines:
-        call = parse_tool_call(lines[0]) if re.match(r"\s*(save_skill|stop_script|set_duty|drop_duty|set_reflex|drop_reflex|remind|drop_reminder|set_codeword|drop_codeword)\b", lines[0], re.I) else None
+        call = parse_tool_call(lines[0]) if re.match(r"\s*(delegate|save_skill|stop_script|set_duty|drop_duty|set_reflex|drop_reflex|remind|drop_reminder|set_codeword|drop_codeword)\b", lines[0], re.I) else None
         if call is None:
             break
         calls.append(call)

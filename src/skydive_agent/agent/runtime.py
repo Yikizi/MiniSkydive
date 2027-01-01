@@ -1194,6 +1194,10 @@ class SkyDiveRuntime:
     # ------------------------------------------------------------ core loop
     def _tools_note(self, *, planner: bool = False) -> str:
         memory = self._open_goal.memory_context() if planner and self._open_goal else ""
+        if planner and self.cfg.agent.allow_slow_bash and getattr(self.llm, "agent", None) == "codex":
+            memory += ('\nFor an independent question, start next_action_plan with a line `delegate "question"` '
+                       'and continue other work. A one-level Astra fork sees this context and returns advice asynchronously. '
+                       'Use only essential words, aim for 12 or fewer. Skip recap, method and prohibitions.\n')
         return memory + self.timing.note(self.upkeep) + (self.tools.note() + self.upkeep.note() + self.cues.note() if self.cfg.agent.allow_slow_bash else "") + self._duty_note()
 
     def _duty_note(self) -> str:
@@ -1338,7 +1342,9 @@ class SkyDiveRuntime:
             return decision
         calls, rest = split_plan(decision.next_action_plan)
         for call in calls:
-            if call.kind == "set_duty":
+            if call.kind == "delegate":
+                text = self.upkeep.delegate(call.body, tracked or self._open_goal)
+            elif call.kind == "set_duty":
                 if tracked is None and self._open_goal is None:
                     # Screen watching took up something that was under way, such as after a restart. Without a goal the
                     # duty had nowhere to live, and a pet went unfed. It waits like a paused goal: the user can keep it.

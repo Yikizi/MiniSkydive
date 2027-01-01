@@ -47,6 +47,7 @@ class Upkeep:
         self._saved: str | None = None
         self._saved_at = 0.0
         self._closed = False
+        self.delegates: dict[asyncio.Task, OpenGoal] = {}
 
     # ---------------------------------------------------------------- set and drop
     def set(self, call: ToolCall, goal: "OpenGoal | None") -> str:
@@ -86,17 +87,52 @@ class Upkeep:
         elif script.watcher:
             script.watcher.add_done_callback(finished)
 
+    def delegate(self, question: str, goal: "OpenGoal | None") -> str:
+        if goal is None or goal is not self.rt._open_goal or getattr(self.rt.llm, "agent", None) != "codex":
+            return "Delegation needs an active Codex goal."
+
+        async def run():
+            start = time.monotonic()
+            usage = None
+            try:
+                async with asyncio.timeout(90):
+                    answer, usage = await self.rt.llm.delegate(question)
+                outcome = "ok"
+            except asyncio.CancelledError:
+                self.rt.history.trace("delegate_cancelled", question=question)
+                raise
+            except Exception as exc:
+                answer, outcome = f"Unavailable ({type(exc).__name__}): {str(exc)[:180]}", "error"
+            self.rt.history.trace("delegate_result", question=question, answer=answer, usage=usage,
+                                  outcome=outcome, elapsed_ms=round((time.monotonic()-start)*1000))
+            if goal is self.rt._open_goal and not self._closed:
+                self.due.append((f"Delegate advice for {question}: {answer}", goal.text))
+                self.ensure()
+
+        self.rt.history.trace("delegate_start", question=question, words=len(question.split()))
+        task = asyncio.create_task(run())
+        self.delegates[task] = goal
+        task.add_done_callback(self.delegates.pop)
+        return f"Delegated in background: {question}"
+
+    def cancel_delegates(self, goal=None):
+        for task, owner in self.delegates.items():
+            if goal is None or goal is owner:
+                task.cancel()
+
     def has_work(self, goal: "OpenGoal") -> bool:
         return bool(self.pending(goal) or goal.duties or any(
             s.reflex for s in self.rt.tools.runner.running()
         ))
 
     def pending(self, goal: "OpenGoal") -> bool:
-        return (any(r.goal == goal.text for r in self.reminders.values())
+        return (any(owner is goal and not t.done() for t, owner in self.delegates.items())
+                or any(r.goal == goal.text for r in self.reminders.values())
                 or any(g == goal.text for _, g in self.due))
 
     def retire(self, goal: "OpenGoal") -> None:
         """A replaced task must not wake the new one. Keep unrelated user alarms."""
+        self.cancel_delegates(goal)
         self.reminders = {n: r for n, r in self.reminders.items()
                           if r.goal != goal.text}
         self.due = [(t, g) for t, g in self.due if g != goal.text]
@@ -130,6 +166,7 @@ class Upkeep:
         return f"Reminder {name} dropped." if had else f"There is no reminder {name}."
 
     def clear(self) -> None:
+        self.cancel_delegates()
         self.reminders.clear()
         self.due.clear()
         self.save()
@@ -280,6 +317,8 @@ class Upkeep:
         if self._saved is not None or self.reminders or self.due or self.rt._open_goal:
             self.save(force=bool(self.rt._open_goal and self.rt._open_goal.duties))
         self._closed = True
+        self.cancel_delegates()
+        await asyncio.gather(*self.delegates, return_exceptions=True)
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)

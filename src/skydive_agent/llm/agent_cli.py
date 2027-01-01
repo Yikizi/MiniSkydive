@@ -264,6 +264,7 @@ class Child:
         self.argv, self.cwd = argv, cwd
         self.proc: asyncio.subprocess.Process | None = None
         self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self.branches: dict[str, asyncio.Queue] = {}
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._next = 0
         self._tasks: list[asyncio.Task[None]] = []
@@ -298,7 +299,9 @@ class Child:
                     if not fut.done():
                         fut.set_result(msg)
                 else:
-                    self.queue.put_nowait(msg)
+                    params = msg.get("params")
+                    tid = params.get("threadId") if isinstance(params, dict) else None
+                    self.branches.get(tid, self.queue).put_nowait(msg)
         finally:
             self.closed = True
             for fut in self._pending.values():
@@ -306,6 +309,8 @@ class Child:
                     fut.set_exception(AgentError(self.gone()))
             self._pending.clear()
             self.queue.put_nowait(None)
+            for queue in self.branches.values():
+                queue.put_nowait(None)
 
     def gone(self) -> str:
         tail = " | ".join(self._err[-2:])[-240:]
@@ -493,6 +498,7 @@ def _data_url(url: str) -> tuple[str, str]:
 class CodexLane(Lane):
     _flags: list[str] | None = None  # what to turn off, the same for every process of this run
     thread = turn_id = ""
+    inbox: asyncio.Queue | None = None
 
     async def prepare(self, exe: str) -> list[str]:
         if CodexLane._flags is None:
@@ -518,11 +524,42 @@ class CodexLane(Lane):
             raise AgentError("Codex is not signed in. Run: codex login")
         params: dict[str, Any] = {
             "model": self.model, "baseInstructions": self.system, "sandbox": "read-only", "approvalPolicy": "never",
-            "ephemeral": True, "cwd": c.cwd, "config": {"web_search": "disabled"}, "serviceName": "miniskydive",
+            "ephemeral": self.name != "smart", "cwd": c.cwd, "config": {"web_search": "disabled"}, "serviceName": "miniskydive",
         }
         if self.priority:
             params["serviceTier"] = "priority"
         self.thread = (await c.request("thread/start", params))["thread"]["id"]
+
+        if self.name == "smart" and (trace := getattr(self, "trace", None)):
+            trace("planner_thread", thread_id=self.thread, model=self.model)
+
+    async def delegate(self, question: str) -> tuple[str, dict | None]:
+        """Fork exactly this completed turn. Only the parent interprets actions."""
+        c = self.child
+        if not c or not self.turn_id or self._busy:
+            raise AgentError("No completed planner turn")
+        fork = await c.request("thread/fork", {
+            "threadId": self.thread, "lastTurnId": self.turn_id, "cwd": c.cwd,
+            "ephemeral": True, "excludeTurns": True, "baseInstructions": self.system,
+            "model": self.model, "sandbox": "read-only", "approvalPolicy": "never",
+        })
+        leaf = CodexLane(self.provider, "smart", self.model, self.effort)
+        leaf.child, leaf.thread, leaf.priority = c, fork["thread"]["id"], self.priority
+        leaf.reported_usage = None
+        leaf.inbox = c.branches[leaf.thread] = asyncio.Queue()
+        try:
+            await leaf.begin([("Side question from the planner. Answer briefly in plain text only. "
+                               "Your reply is advice, no actions or further delegation. " + question, [])])
+            answer = "".join([t async for t in leaf.read()]).strip()
+            leaf.turn_id = ""
+            return answer or "No text returned", leaf.reported_usage
+        finally:
+            with suppress(AgentError):
+                if leaf.turn_id:
+                    await c.request("turn/interrupt", {"threadId": leaf.thread, "turnId": leaf.turn_id}, timeout=3)
+            with suppress(AgentError):
+                await c.request("thread/unsubscribe", {"threadId": leaf.thread}, timeout=3)
+            c.branches.pop(leaf.thread, None)
 
     async def begin(self, parts: list[tuple[str, list[str]]]) -> None:
         items: list[dict[str, Any]] = []
@@ -546,7 +583,7 @@ class CodexLane(Lane):
         assert c
         item, wrote = None, False
         while True:
-            msg = await c.queue.get()
+            msg = await (self.inbox or c.queue).get()
             if msg is None:
                 raise AgentError(c.gone())
             p, method = msg.get("params") or {}, msg.get("method")
@@ -733,6 +770,12 @@ class AgentAwareLLM(UnifiedDualModeLLM):
     def agent(self) -> str | None:
         d = (self.cfg.dialect or "").strip().lower()
         return d if d in DEFAULTS else None
+
+    async def delegate(self, question: str) -> tuple[str, dict | None]:
+        lane = self._lanes.get("smart")
+        if not isinstance(lane, CodexLane):
+            raise AgentError("No Codex planner")
+        return await lane.delegate(question)
 
     async def _lane(self, name: str) -> Lane:
         provider = self.agent
