@@ -18,8 +18,8 @@ LOOK_CHOICES = {
 VOICE_CHOICES = {
     "HOLD": "Objection, alarm, stop, hesitation or a challenge requiring a pause before proceeding.",
     "SIDE": "A casual question or status request that allows work to continue.",
-    "ACK": "Only praise, acknowledgment, filler or noise.",
-    "TASK": "New instruction, preference, correction, request to act or resume.",
+    "ACK": "Pure praise, filler or passive acknowledgment only. No request to continue.",
+    "TASK": "Any instruction, including permission to proceed or resume, a new task, preference or correction. Includes 'go ahead' and Estonian 'pane edasi'.",
 }
 
 
