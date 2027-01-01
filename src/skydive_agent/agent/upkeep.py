@@ -217,6 +217,7 @@ class Upkeep:
         if goal is not None and self.has_work(goal):
             state["goal"] = {
                 "text": goal.text, "plan": goal.plan, "notes": goal.notes[-6:],
+                "task_memory": goal.task_memory,
                 "rechecked": goal.rechecked, "waiting": goal.waiting,
                 "duties": [{"line": d.line, "window": d.window} for d in goal.duties.values() if d.line],
             }
@@ -253,20 +254,22 @@ class Upkeep:
             print(f"[REMIND] cannot read {self.path.name}: {exc!r}", flush=True)
             return ""
         going: list[str] = []
-        if goal and fresh and self.rt._open_goal is None:
+        if goal and (fresh or goal.get("waiting") == "user") and self.rt._open_goal is None:
             opened = OpenGoal(goal["text"], status="paused", plan=goal.get("plan", ""), notes=list(goal.get("notes", [])))
-            for d in goal.get("duties", []):
+            for d in (goal.get("duties", []) if fresh and goal.get("waiting") != "user" else []):
                 call = parse_tool_call(d["line"])
                 if call is not None and call.kind == "set_duty":
                     self.rt._set_duty(call, opened)
                     if call.name in opened.duties:
                         opened.duties[call.name].window = d["window"]
                         going.append(call.name)
+            if isinstance(goal.get("task_memory"), str):
+                opened.replace_memory(goal["task_memory"])
             opened.waiting = goal.get("waiting") or "scheduled"
             opened.rechecked = goal.get("rechecked", False)
             self.rt._open_goal = opened
             self.rt._ensure_duty_loop()
-            if not self.has_work(opened):
+            if opened.waiting != "user" and not self.has_work(opened):
                 self.park(opened, "")
         if self.reminders or self.due or going:
             self.ensure()

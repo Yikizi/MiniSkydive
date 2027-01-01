@@ -138,7 +138,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
    - Inspect the user's ENTIRE goal, the timestamped screenshots & action history (archived in `history.txt`), and the latest screenshot.
    - The transparent HUD layer (`pen`, `marker`, `label`, `caption`, `clear`) is excluded from screenshots by design, so `ok=true` confirms rendering and absent overlay ink is never a reason to retry.
    - Verify strictly from the visual screen whether EVERY part of the user's goal (including quality, completeness, and multi-part requirements) is genuinely achieved — NEVER rubber-stamp `task_completed=true` if a requested desktop change (closing a window, opening a page, playing media, clicking a button) has NOT visually happened on the latest screenshot, or if the fast model only gave a lazy reply/`noop` without acting.
-   - Output a SINGLE valid JSON object ONLY (no markdown fences, no extra text) with these keys:
+   - Return JSON only (optional update_memory):
      {
        "task_completed": boolean,
        "should_continue": boolean,

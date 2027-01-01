@@ -147,7 +147,7 @@ class PostActionReflector:
             "Critically verify from the screenshot whether the ENTIRE goal (including visual quality and completeness) is truly achieved. "
             "If you need earlier interactions/screenshots or local shell info, invoke `recall_history ...` or `run_bash ...` in next_action_plan. "
             f"Otherwise write a clear ordered milestone plan in next_action_plan (with {plan_coords} for the immediate next step). "
-            "Return strict JSON with keys: task_completed, should_continue, next_action_plan, decision_note."
+            "Return strict JSON with keys: task_completed, should_continue, next_action_plan, decision_note. Optional update_memory."
         )
         return await self._run_reflect_turn(
             prompt=reflect_prompt,
@@ -179,7 +179,7 @@ class PostActionReflector:
             f"{recalled.format_text()}\n"
             "Use the recalled operations and attached historical screenshots above to decide the actual task status, "
             "run another `recall_history ...` / `run_bash ...` if needed, or emit a concrete next_action_plan. "
-            "Keep reasoning concise and emit strict JSON immediately with keys: task_completed, should_continue, next_action_plan, decision_note."
+            "Keep reasoning concise and emit strict JSON immediately with keys: task_completed, should_continue, next_action_plan, decision_note. Optional update_memory."
         )
         primary = recalled.frames[0] if recalled.frames else None
         extras = recalled.frames[1:] if len(recalled.frames) > 1 else None
@@ -222,7 +222,7 @@ class PostActionReflector:
             f"{'The first attached picture is a screenshot of the screen after it.' if has_screen else ''}{shown}\n"
             "Use the command result above to decide whether the goal is now complete, invoke another `run_bash ...` / `recall_history ...`, "
             "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
-            "Return strict JSON with keys: task_completed, should_continue, next_action_plan, decision_note."
+            "Return strict JSON with keys: task_completed, should_continue, next_action_plan, decision_note. Optional update_memory."
         )
         return await self._run_reflect_turn(
             prompt=bash_prompt,
@@ -328,6 +328,8 @@ class PostActionReflector:
 
         # Append the reflection JSON reply verbatim so the next fast-action call reuses 100% of this KV cache!
         reply_to_store = res.content.strip() or decision.model_dump_json()
+        if decision.update_memory is not None:
+            reply_to_store = decision.model_dump_json()
         if not background:
             memory.append_assistant(reply_to_store, tag=f"{tag_prefix}_reply")
 
