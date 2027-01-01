@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -51,14 +52,77 @@ class Upkeep:
     def set(self, call: ToolCall, goal: "OpenGoal | None") -> str:
         if call.name not in self.reminders and len(self.reminders) >= MAX_REMINDERS:
             return f"Reminder {call.name} NOT set: there are {MAX_REMINDERS} already. Drop one first."
+        delay = call.in_s
+        forecast = ""
+        if goal and call.progress:
+            value, target = call.progress
+            now = time.monotonic()
+            previous = goal.progress.get(call.name)
+            goal.progress[call.name] = (now, value, target)
+            if previous and previous[2] == target and previous[1] < value < target and now > previous[0]:
+                rate = (value - previous[1]) / (now - previous[0])
+                eta = (target - value) / rate
+                if math.isfinite(eta):
+                    reserve = (self.rt.timing.estimate("plan") or {}).get("p95_s", 0)
+                    delay = max(3.0, min(delay, eta - reserve))
+                    forecast = f" Estimated target in {eta:.1f}s at {rate:.2f}/s; verify before acting."
         self.reminders[call.name] = Reminder(
-            call.name, call.body, time.time() + call.in_s, call.every_s, goal.text if goal is not None else ""
+            call.name, call.body, time.time() + delay, call.every_s, goal.text if goal is not None else ""
         )
         self.ensure()
         self.save()
-        return f"Reminder set. {self.reminders[call.name].describe()[2:]}"
+        return f"Reminder set. {self.reminders[call.name].describe()[2:]}{forecast}"
+
+    def watch_reflex(self, script, goal: "OpenGoal") -> None:
+        """Deliver the outcome once, including a fast exit before begin() returned."""
+        def finished(_):
+            if self._closed or script.stopped or self.rt._open_goal is not goal:
+                return
+            result = "failed or expired" if script.exit_code else "ended"
+            self.due.append((f"Reflex {script.name} {result}. Verify the outcome before retrying.", goal.text))
+            self.ensure()
+        if not script.running:
+            finished(None)
+        elif script.watcher:
+            script.watcher.add_done_callback(finished)
+
+    def has_work(self, goal: "OpenGoal") -> bool:
+        return bool(self.pending(goal) or goal.duties or any(
+            s.reflex for s in self.rt.tools.runner.running()
+        ))
+
+    def pending(self, goal: "OpenGoal") -> bool:
+        return (any(r.goal == goal.text for r in self.reminders.values())
+                or any(g == goal.text for _, g in self.due))
+
+    def retire(self, goal: "OpenGoal") -> None:
+        """A replaced task must not wake the new one. Keep unrelated user alarms."""
+        self.reminders = {n: r for n, r in self.reminders.items()
+                          if r.goal != goal.text}
+        self.due = [(t, g) for t, g in self.due if g != goal.text]
+        self.save()
+
+    def park(self, goal: "OpenGoal", reason: str) -> str:
+        # A first unexplained pause gets one opportunity to repair its plan.
+        if reason:
+            goal.waiting = "user"
+        elif self.has_work(goal):
+            goal.waiting = "scheduled"
+            self.ensure()
+        elif not goal.rechecked:
+            goal.rechecked = True
+            estimate = self.rt.timing.estimate("plan")
+            delay = max(3.0, estimate["p95_s"] if estimate else 3.0)
+            self.set(ToolCall("remind", name="_resume", in_s=delay,
+                              body="Unfinished pause. Check progress, schedule the next event or explain the blocker."), goal)
+            goal.waiting = "scheduled" if self.pending(goal) else "user"
+        else:
+            goal.waiting = "user"
+        print(f"[TIME] waiting={goal.waiting} reason={reason[:100] or 'no plan'}", flush=True)
+        return goal.waiting
 
     def drop(self, name: str) -> str:
+        self.due = [(t, g) for t, g in self.due if name != "all" and not t.startswith(name + ": ")]
         had = list(self.reminders) if name == "all" else [name] if name in self.reminders else []
         for n in had:
             del self.reminders[n]
@@ -89,7 +153,10 @@ class Upkeep:
 
     # ---------------------------------------------------------------- time
     async def _loop(self) -> None:
-        while self.reminders or self.due or (self.rt._open_goal is not None and self.rt._open_goal.duties):
+        while not self._closed:
+            goal = self.rt._open_goal
+            if not (self.reminders or self.due or (goal and (goal.duties or goal.waiting == "scheduled"))):
+                break
             try:
                 await self._tick()
             except Exception as exc:
@@ -99,13 +166,13 @@ class Upkeep:
 
     async def _tick(self) -> None:
         goal, now = self.rt._open_goal, time.time()
-        if goal is not None and goal.status == "paused" and any(r.goal == goal.text for r in self.reminders.values()):
+        if goal is not None and goal.status == "paused" and (self.pending(goal) or goal.waiting == "scheduled" and not goal.duties):
             goal.touched = time.monotonic()  # it does not go stale while it waits for its own reminder
         for r in list(self.reminders.values()):
             if r.due > now:
                 continue
             r.left -= 1
-            if r.every_s and r.goal and (goal is None or goal.text != r.goal):
+            if r.every_s and r.goal and goal is not None and goal.text != r.goal:
                 del self.reminders[r.name]  # that goal is over
                 continue
             if r.every_s and r.left > 0:
@@ -115,7 +182,13 @@ class Upkeep:
             if not any(t.startswith(f"{r.name}: ") for t, _ in self.due):
                 self.due.append((f"{r.name}: {r.text}", r.goal))
             print(f"[REMIND] {r.name} is due", flush=True)
-        if self.due and self.rt.is_idle and not self.rt.vad.in_speech and time.monotonic() - self.rt.last_action_finished_at > 1.0:
+        # A duty can expire or be dropped while the parent is asleep.
+        if (goal and goal.status == "paused" and goal.waiting == "scheduled"
+                and not self.has_work(goal)):
+            self.park(goal, "")
+        if (self.due and self.rt.is_idle and not self.rt.vad.in_speech
+                and not (goal and goal.waiting == "user")
+                and time.monotonic() - self.rt.last_action_finished_at > 1.0):
             await self._wake()
         duties = goal is not None and bool(goal.duties)
         self.save(force=duties and now - self._saved_at > 20)
@@ -129,15 +202,22 @@ class Upkeep:
             self.rt._open_goal = OpenGoal(goal, status="paused")
         if self.rt._open_goal is not None:
             self.rt._open_goal.touched = time.monotonic()
-        await self.rt.submit_text("Your own reminder is due. " + " | ".join(t for t, _ in due), source="reminder", wait=False)
+        try:
+            await self.rt.submit_text("Your own reminder is due. " + " | ".join(t for t, _ in due), source="reminder", wait=False)
+        except Exception:
+            self.due[:0] = due
+            raise
 
     # ---------------------------------------------------------------- restarts
     def _state(self) -> dict[str, Any]:
         goal = self.rt._open_goal
         state: dict[str, Any] = {"reminders": [asdict(r) for r in self.reminders.values()]}
-        if goal is not None and (goal.duties or any(r.goal == goal.text for r in self.reminders.values())):
+        if self.due:
+            state["due"] = list(self.due)
+        if goal is not None and self.has_work(goal):
             state["goal"] = {
                 "text": goal.text, "plan": goal.plan, "notes": goal.notes[-6:],
+                "rechecked": goal.rechecked, "waiting": goal.waiting,
                 "duties": [{"line": d.line, "window": d.window} for d in goal.duties.values() if d.line],
             }
         return state
@@ -165,6 +245,7 @@ class Upkeep:
         try:
             state = json.loads(self.path.read_text(encoding="utf-8"))
             self.reminders = {r["name"]: Reminder(**r) for r in state.get("reminders", [])}
+            self.due = [(t, g) for t, g in state.get("due", [])]
             goal, fresh = state.get("goal"), time.time() - float(state.get("saved", 0)) < RESTORE_S
         except FileNotFoundError:
             return ""
@@ -181,15 +262,20 @@ class Upkeep:
                     if call.name in opened.duties:
                         opened.duties[call.name].window = d["window"]
                         going.append(call.name)
+            opened.waiting = goal.get("waiting") or "scheduled"
+            opened.rechecked = goal.get("rechecked", False)
             self.rt._open_goal = opened
             self.rt._ensure_duty_loop()
-        if self.reminders or going:
+            if not self.has_work(opened):
+                self.park(opened, "")
+        if self.reminders or self.due or going:
             self.ensure()
         print(f"[REMIND] restored: {len(self.reminders)} reminders, duties {going or 'none'}", flush=True)
         return f"I'm back and still doing this by myself: {', '.join(going)}. Press Esc if I should stop." if going else ""
 
     async def close(self) -> None:
-        self.save(force=bool(self.rt._open_goal and self.rt._open_goal.duties))
+        if self._saved is not None or self.reminders or self.due or self.rt._open_goal:
+            self.save(force=bool(self.rt._open_goal and self.rt._open_goal.duties))
         self._closed = True
         if self._task is not None:
             self._task.cancel()

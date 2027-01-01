@@ -45,6 +45,7 @@ from .cues import Cues
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
 from .upkeep import Upkeep
+from .timing import Timing
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _GOAL_MARK = re.compile(r"^\s*#\s*goal:\s*(keep|new|stop)\b", re.I | re.M)
@@ -124,6 +125,9 @@ class OpenGoal:
     text: str
     status: str = "running"  # running | interrupted (by speech) | paused (waiting for the user)
     plan: str = ""
+    waiting: str = ""
+    rechecked: bool = False
+    progress: dict[str, tuple[float, float, float]] = field(default_factory=dict)
     plan_current: bool = False  # False once the planner has started to replace the plan
     notes: list[str] = field(default_factory=list)
     script: Script | None = None  # the planner was waiting for this one
@@ -240,6 +244,7 @@ class SkyDiveRuntime:
         self._hands_free.set()
         self._duty_lock = asyncio.Lock()
         self._duty_task: asyncio.Task[None] | None = None
+        self.timing = Timing(self.cfg.llm, self.history.session_dir)
         self.upkeep = Upkeep(self)
         self.cues = Cues(self)
         self.last_action_finished_at: float = 0.0
@@ -412,6 +417,8 @@ class SkyDiveRuntime:
     def status(self) -> dict[str, Any]:
         return {
             "state": self._state,
+            "timing": self.timing.snapshot(self.upkeep),
+            "waiting_for": self._open_goal.waiting if self._open_goal else "",
             "uptime_s": round(time.time() - self._started_at, 1),
             "session_id": self.history.session_id,
             "history_file": str(self.history.history_path),
@@ -782,6 +789,8 @@ class SkyDiveRuntime:
         ):
             carry = None
         if carry is None:
+            if self._open_goal is not None:
+                self.upkeep.retire(self._open_goal)
             await self.tools.runner.stop_task(reflexes=True)
             self._open_goal = OpenGoal(goal)
         self._current_goal = goal
@@ -986,6 +995,9 @@ class SkyDiveRuntime:
         wait: bool = False,
     ) -> dict[str, Any]:
         """Proactively inspect a significant screen change ONLY when idle and user is silent."""
+        if (self._open_goal and self._open_goal.waiting == "scheduled"
+                and not self._active_watch_items and self.upkeep.has_work(self._open_goal)):
+            return {"status": "skipped", "reason": "scheduled"}
         if not self.is_idle or self.vad.in_speech:
             return {"status": "skipped", "reason": "busy_or_speaking"}
 
@@ -1060,7 +1072,7 @@ class SkyDiveRuntime:
 
     # ------------------------------------------------------------ core loop
     def _tools_note(self) -> str:
-        return (self.tools.note() + self.upkeep.note() + self.cues.note() if self.cfg.agent.allow_slow_bash else "") + self._duty_note()
+        return self.timing.note(self.upkeep) + (self.tools.note() + self.upkeep.note() + self.cues.note() if self.cfg.agent.allow_slow_bash else "") + self._duty_note()
 
     def _duty_note(self) -> str:
         duties = self._open_goal.duties.values() if self._open_goal is not None else ()
@@ -1070,7 +1082,7 @@ class SkyDiveRuntime:
         """What the fast model has to know every turn: who else is using the mouse and keyboard."""
         hands = [s.name for s in self.tools.runner.running() if s.hands]
         busy = f"The script {', '.join(hands)} is using the mouse and keyboard now: only `wait` until it ends.\n" if hands else ""
-        return busy + self.upkeep.fast_note() + self._duty_note()
+        return busy + self.timing.note(self.upkeep, short=True) + self.upkeep.fast_note() + self._duty_note()
 
     def _set_duty(self, call: ToolCall, goal: OpenGoal) -> str:
         tool = parse_tool_call(call.body)
@@ -1127,6 +1139,7 @@ class SkyDiveRuntime:
             duty.problem = f"could not look: {str(exc)[:100] or type(exc).__name__}"
             duty.last = time.monotonic() - duty.every_s + 5
             return
+        self.timing.record("look", (time.monotonic() - t0) * 1000)
         duty.answer, duty.problem = said[:160], ""
         words = re.findall(r"\b(yes|no|help)\b", said, re.I)
         meaning = words[-1].lower() if words else "help"  # it says what it sees first, then decides
@@ -1144,6 +1157,8 @@ class SkyDiveRuntime:
     async def _duty_loop(self) -> None:
         """Covers the times when no turn of the main loop comes by: planning, scripts, waiting for the user."""
         while (goal := self._open_goal) is not None and goal.duties:
+            if goal.waiting == "user":
+                return
             if goal.status == "paused" and time.monotonic() - goal.touched > _PAUSED_GOAL_S:
                 goal.duties.clear()
                 return
@@ -1157,7 +1172,7 @@ class SkyDiveRuntime:
 
     async def _run_due_duties(self) -> None:
         goal = self._open_goal
-        if goal is None or not goal.duties:
+        if goal is None or not goal.duties or goal.waiting == "user":
             return
         async with self._duty_lock:
             for duty in list(goal.duties.values()):
@@ -1214,6 +1229,10 @@ class SkyDiveRuntime:
                 res = await self.tools.begin(call)
                 assert isinstance(res, BashExecResult)
                 text = res.stdout or res.stderr
+                if call.kind == "set_reflex" and tracked and res.exit_code == 0:
+                    script = self.tools.runner.find(call.body.split()[1].lower())
+                    if script:
+                        self.upkeep.watch_reflex(script, tracked)
             print(f"[PLAN] {text[:160]}", flush=True)
             self.tools.notices.append(text)
         if not calls:
@@ -1227,6 +1246,8 @@ class SkyDiveRuntime:
         if carry is None:
             return ""
         state = "you were working on it when the user spoke" if carry.status == "interrupted" else "waiting for the user"
+        if carry.waiting == "scheduled":
+            state = "scheduled to resume automatically"
         keep = (
             "a remark, praise, question, hint, correction, \"go on\", or filler such as \"mm-hmm\". "
             "Answer or act on it; the open goal goes on by itself."
@@ -1416,6 +1437,7 @@ class SkyDiveRuntime:
         consecutive_waits = 0
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
+        pause_reason = ""
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
         tracked = self._open_goal if acted_any else None  # probes and screen watching have no goal of their own
@@ -1780,6 +1802,7 @@ class SkyDiveRuntime:
                 ttft_ms = 0.0 if instant_clear and step == 1 else self.llm.last_ttft_ms
                 self.memory.record_usage(fast_usage)
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
+                self.timing.record("first_token", ttft_ms)
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
 
                 # Early partial-speech speculative step: execute at most 1 safe prep action,
@@ -1909,6 +1932,9 @@ class SkyDiveRuntime:
                     if meaning == "keep":
                         carry.notes.append(f"(not the user) {utterance}" if source == "reminder" else utterance)
                         carry.status, carry.touched = "running", time.monotonic()
+                        carry.waiting = ""
+                        if source != "reminder":
+                            carry.rechecked = False
                         goal = carry.prompt()
                         self._current_goal = goal
                         if script is not None:
@@ -1925,6 +1951,7 @@ class SkyDiveRuntime:
                             continue
                     else:
                         await self.tools.runner.stop_task(reflexes=True)
+                        self.upkeep.retire(carry)
                         if meaning == "stop":
                             tracked = self._open_goal = None
                             if not had_gui_action and not fast_escalated:
@@ -1980,6 +2007,7 @@ class SkyDiveRuntime:
                     ready, bg_check = (None if bg_check.cancelled() or bg_check.exception() else bg_check.result()), None
                     if ready is not None:
                         d = ready.decision = await self._quick(ready.decision, tracked)
+                        self.timing.record("plan", ready.elapsed_ms)
                         self.history.log_reflection(step, d, elapsed_ms=ready.elapsed_ms, reasoning_preview=ready.reasoning_content)
                         if not d.should_continue or d.task_completed:
                             active_plan = (
@@ -2244,6 +2272,7 @@ class SkyDiveRuntime:
                     decision = report.decision
                     self._last_reflection = decision
                     if ready is None:
+                        self.timing.record("plan", report.elapsed_ms)
                         self.history.log_reflection(
                             step,
                             decision,
@@ -2293,6 +2322,7 @@ class SkyDiveRuntime:
                                 recalled=recalled,
                                 history_path=str(self.history.history_path),
                                 recall_index=tool_rounds,
+                                context_note=self._tools_note(),
                             )
                         else:
                             assert call is not None
@@ -2312,6 +2342,7 @@ class SkyDiveRuntime:
                             self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                         decision = report.decision
                         self._last_reflection = decision
+                        self.timing.record("plan", report.elapsed_ms)
                         self.history.log_reflection(
                             step,
                             decision,
@@ -2384,10 +2415,11 @@ class SkyDiveRuntime:
                             await self._emit("action.result", step=step, **say_res.to_dict())
                             self.history.log_actions(step, say_cmd.raw, [say_res])
                     final_status = "completed"
-                    if tracked is not None and self._open_goal is tracked:
-                        self._open_goal = None
                     break
                 if not decision.should_continue:
+                    reason = decision.next_action_plan.strip()
+                    if reason.lower().startswith(("await_user:", "blocked:")):
+                        pause_reason = reason
                     final_status = "paused"
                     break
                 active_plan = decision.next_action_plan
@@ -2410,6 +2442,21 @@ class SkyDiveRuntime:
 
             if tracked is not None and self._open_goal is tracked and final_status != "stopped":
                 tracked.status, tracked.touched = "paused", time.monotonic()
+                if final_status == "completed":
+                    if self.upkeep.has_work(tracked):
+                        # The current turn can be done while monitoring is still owed.
+                        final_status = "paused"
+                    else:
+                        self._open_goal = None
+                if final_status == "paused":
+                    if pause_reason:
+                        tracked.duties.clear()
+                        await self.tools.runner.stop_task(reflexes=True)
+                    waiting = self.upkeep.park(tracked, pause_reason)
+                    if waiting == "user" and not pause_reason:
+                        await self._say(step, "I couldn't find the next step. Tell me how to continue.")
+                elif final_status != "completed":
+                    tracked.waiting = "user"
                 if final_status == "max_steps":
                     await self._say(step, f"I've paused after {step} steps and it isn't finished yet. Say go on and I'll continue.")
             if acted_any and final_status != "stopped" and (self._open_goal is None or self._open_goal is tracked):
@@ -2450,6 +2497,7 @@ class SkyDiveRuntime:
         except Exception as exc:
             if tracked is not None and self._open_goal is tracked:
                 tracked.status, tracked.touched = "paused", time.monotonic()
+                tracked.waiting = "user"
                 await self.tools.runner.stop_task()
             await self._emit("error", message=str(exc), goal=goal, step=step)
             if acted_any:
@@ -2464,6 +2512,7 @@ class SkyDiveRuntime:
                 "context": self.memory.stats(),
             }
         finally:
+            self.timing.save()
             if bg_check is not None:
                 bg_check.cancel()
             if acted_any:
@@ -2477,6 +2526,7 @@ class SkyDiveRuntime:
                 self._partial_requeue_task = asyncio.create_task(self.submit_partial_speech(queued, wait=False))
 
     async def aclose(self) -> None:
+        self.timing.save()
         await self.upkeep.close()
         self._open_goal = None
         if self._duty_task is not None:

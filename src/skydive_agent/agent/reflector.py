@@ -167,12 +167,14 @@ class PostActionReflector:
         recalled: HistoryRecallResult,
         history_path: str,
         recall_index: int = 1,
+        context_note: str = "",
     ) -> ReflectionReport:
         """Feed recalled past actions AND screenshots from a requested interval back to the slow model."""
         recall_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
             f"Goal: {goal}\n"
+            f"{context_note}"
             f"[RECALLED HISTORY FROM {history_path}]\n"
             f"{recalled.format_text()}\n"
             "Use the recalled operations and attached historical screenshots above to decide the actual task status, "

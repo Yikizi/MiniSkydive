@@ -357,6 +357,7 @@ class ToolCall:
     hands: bool = False
     every_s: float = 0.0
     in_s: float = 0.0
+    progress: tuple[float, float] | None = None
     look: str = ""  # a duty asks this about the screen first
     at: tuple[int, int, int, int] | None = None
     line: str = ""  # as the planner wrote it
@@ -368,7 +369,7 @@ _SAVE = re.compile(r"^save_skill\s+([\w-]+)\s*:?\s*(.*)$", re.I | re.S)
 _DUTY = re.compile(
     r"^set_duty\s+([\w-]+)\s+every=(\d+(?:\.\d+)?)s?((?:\s+(?:at=\d+,\d+,\d+,\d+|look=\"[^\"]+\"))*)\s*:?\s*(.+)$", re.I | re.S
 )
-_REMIND = re.compile(r"^remind\s+([\w-]+)((?:\s+(?:in|every)=\d+(?:\.\d+)?[smh]?)+)\s*:\s*(.+)$", re.I | re.S)
+_REMIND = re.compile(r"^remind\s+([\w-]+)((?:\s+(?:(?:in|every)=\d+(?:\.\d+)?[smh]?|progress=\d+(?:\.\d+)?/\d+(?:\.\d+)?))+)\s*:\s*(.+)$", re.I | re.S)
 _CUE = re.compile(r"^set_codeword\s+([\w-]+)\s+heard=\"([^\"]+)\"\s*:\s*(.+)$", re.I | re.S)
 _REFLEX = re.compile(
     r"^set_reflex\s+([\w-]+)\s+when=(\d+)\s*,\s*(\d+)\s+(is|not)=(#[0-9a-f]{6})\b((?:\s+(?:tol=\d+|once))*)\s*:\s*(.+)$", re.I | re.S
@@ -420,7 +421,12 @@ def parse_tool_call(plan: str) -> ToolCall | None:
         when = {k.lower(): float(v) * {"m": 60, "h": 3600}.get(u.lower(), 1) for k, v, u in
                 re.findall(r"(in|every)=(\d+(?:\.\d+)?)([smh]?)", m.group(2), re.I)}
         every = max(15.0, when["every"]) if "every" in when else 0.0
-        return ToolCall("remind", body=m.group(3).strip(), name=m.group(1).lower(), every_s=every, in_s=max(3.0, when.get("in", every)))
+        observed = re.search(r"progress=([\d.]+)/([\d.]+)", m[2], re.I)
+        if not when:
+            return None
+        progress = (float(observed[1]), float(observed[2])) if observed else None
+        return ToolCall("remind", body=m.group(3).strip(), name=m.group(1).lower(), every_s=every,
+                        progress=progress, in_s=max(3.0, when.get("in", every)))
     if m := _CUE.match(text):
         return ToolCall("set_codeword", body=m.group(3).strip(), name=m.group(1).lower(), look=m.group(2).strip())
     if re.match(r"set_reflex\b", text, re.I):

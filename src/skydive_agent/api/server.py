@@ -147,6 +147,8 @@ class SessionManager:
                     "session_id": sid,
                     "kind": "app",
                     "state": sess.runtime._state,
+                    "timing": sess.runtime.timing.snapshot(sess.runtime.upkeep),
+                    "waiting_for": sess.runtime._open_goal.waiting if sess.runtime._open_goal else "",
                     "tasks_processed": sess.runtime._tasks_processed,
                     "context": sess.runtime.memory.stats(),
                 }
