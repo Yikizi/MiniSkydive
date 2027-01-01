@@ -60,3 +60,22 @@ def test_voice_route(tmp_path, route):
         await rt.aclose()
 
     asyncio.run(run())
+
+
+def test_hold_does_not_deadlock_with_pending_click(tmp_path):
+    async def run():
+        model = Models(['click 10 20'], [])
+        model.agent = "codex"
+        model.voice_intent = AsyncMock(return_value=("HOLD", "Paused"))
+        rt, did = make(tmp_path, model)
+        await rt.submit_text("work", wait=False)
+        rt.set_soft_pause(True)
+        await until(lambda: model.fast_prompts)
+        await asyncio.sleep(.03)
+        result = await asyncio.wait_for(rt.voice_interruption("wait why?"), 1)
+        assert result == "HOLD" and rt.is_idle
+        assert did == ['say "Paused"']
+        assert rt._open_goal.waiting == "user"
+        await rt.aclose()
+
+    asyncio.run(run())

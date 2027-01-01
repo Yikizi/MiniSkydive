@@ -786,6 +786,8 @@ class SkyDiveRuntime:
             self._open_goal.status = "interrupted"
             self._open_goal.touched = time.monotonic()
         self._cancel_event.set()
+        # HOLD waits for this driver to exit. Unblock it before joining, with dispatch cancelled.
+        self._voice_clear.set()
         self._resume_event.set()  # unblock any paused worker so cancellation finishes immediately
         if not interrupted:
             self._open_goal = None
@@ -1296,6 +1298,8 @@ class SkyDiveRuntime:
         if not self.cfg.agent.allow_slow_bash:
             return decision
         await self._voice_clear.wait()
+        if self._cancel_event.is_set():
+            raise asyncio.CancelledError
         calls, rest = split_plan(decision.next_action_plan)
         for call in calls:
             if call.kind == "set_duty":
@@ -1403,6 +1407,8 @@ class SkyDiveRuntime:
         if attached is None:
             assert call is not None
             await self._voice_clear.wait()
+            if self._cancel_event.is_set():
+                raise asyncio.CancelledError
             await self._emit("bash.started", step=step, command=call.body or f"{call.kind} {call.name}")
             begun = await self.tools.begin(call)
         else:
@@ -1795,7 +1801,8 @@ class SkyDiveRuntime:
                             return
                         if not self._resume_event.is_set():
                             try:
-                                await asyncio.wait_for(self._resume_event.wait(), timeout=6.0)
+                                async with asyncio.timeout(6):
+                                    await self._resume_event.wait()
                             except TimeoutError:
                                 self._resume_event.set()
                         await self._voice_clear.wait()
