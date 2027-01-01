@@ -6,7 +6,7 @@ from skydive_agent.config import LLMConfig
 from skydive_agent.llm.agent_cli import AgentAwareLLM
 
 
-def test_decisions_routes_and_falls_back():
+def test_decisions_routes_and_abstains():
     async def run():
         llm = AgentAwareLLM(LLMConfig(dialect="codex", gemini_decisions=True))
         events = []
@@ -21,14 +21,14 @@ def test_decisions_routes_and_falls_back():
         llm.decisions.client = httpx.AsyncClient(transport=httpx.MockTransport(serve))
 
         async def fallback(lane, messages):
-            assert lane == "look"
-            yield "no"
+            raise AssertionError("Unexpected generative routing call")
+            yield
 
         llm._run = fallback
         try:
             assert await llm.look("ready?", b"x") == "yes"
             assert await llm.voice_intent("wait", "goal", "plan") == ("HOLD", "")
-            assert await llm.look("ready?", b"x") == "no"
+            assert await llm.look("ready?", b"x") == "help"
             assert events[-1]["outcome"] == "uncertain"
             assert await llm.look("ready?", b"x") == "help"
             assert len(events) == 4

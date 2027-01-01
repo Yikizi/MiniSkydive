@@ -844,8 +844,7 @@ class AgentAwareLLM(UnifiedDualModeLLM):
         payload = json.dumps(dict(turn=time.monotonic_ns(), goal=goal, plan=plan, utterance=text), ensure_ascii=False)
         if self.cfg.gemini_decisions:
             route = await self.decisions.voice(payload, getattr(self, "trace", None))
-            if route:
-                return route, ""
+            return (route, "") if route else ("HOLD", "Unsure what you meant. Paused.")
         messages = [{"role": "system", "content": VOICE_PROMPT}, {"role": "user", "content": payload}]
         raw = "".join([t async for t in self._run("voice", messages)]).strip()
         kind, _, reply = raw.partition(":")
@@ -867,8 +866,7 @@ class AgentAwareLLM(UnifiedDualModeLLM):
         """One question about one picture, for a duty. The clock makes every question a new one for the thread."""
         if self.cfg.gemini_decisions:
             verdict = await self.decisions.look(question, jpeg, getattr(self, "trace", None))
-            if verdict:
-                return verdict
+            return verdict or "help"
         url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
         messages = [
             {"role": "system", "content": LOOK_PROMPT},
@@ -900,7 +898,7 @@ class AgentAwareLLM(UnifiedDualModeLLM):
             for name in ("fast", "smart"):
                 await (await self._lane(name)).warm(system + _NO_TOOLS)
 
-            if self.agent == "codex":
+            if self.agent == "codex" and not self.cfg.gemini_decisions:
                 await (await self._lane("voice")).warm(VOICE_PROMPT + _NO_TOOLS)
 
     async def release_remote_session(self) -> None:

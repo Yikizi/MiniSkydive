@@ -25,6 +25,10 @@ VOICE_CHOICES = {
 
 def _key():
     value = os.getenv("MINISKYDIVE_GEMINI_API_KEY")
+    if not value and sys.platform == "darwin":
+        path = Path.home() / "Library/Application Support/Skydive-Agent/decisions.key"
+        if path.is_file():
+            return path.read_text().strip()
     if value or sys.platform != "win32":
         return value
     path = Path(os.environ["LOCALAPPDATA"]) / "MiniSkydive" / "decisions.dpapi"
