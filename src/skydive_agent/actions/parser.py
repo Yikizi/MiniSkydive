@@ -268,6 +268,20 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         return None
     verb, rest = tokens[0].lower(), tokens[1:]
     try:
+        if verb == "window":
+            if rest == ["list"]:
+                return ActionCommand(verb, {"op": "list"}, line)
+            if len(rest) < 3 or not rest[0].isdecimal() or int(rest[0]) < 1:
+                return None
+            args = {"id": int(rest[0]), "op": rest[1].lower()}
+            if args["op"] == "click" and len(rest) == 4 and all(v.isdecimal() for v in rest[2:]):
+                # Local points. Do not clamp an invalid point onto the window edge.
+                args.update(x=int(rest[2]), y=int(rest[3]))
+            elif args["op"] == "key" and len(rest) == 3 and rest[2]:
+                args["combo"] = rest[2]
+            else:
+                return None
+            return ActionCommand(verb, args, line)
         if verb in ("move", "click", "double_click", "right_click") and len(rest) >= 2:
             x, y = _parse_xy(rest[0], rest[1])
             args = {"x": x, "y": y}

@@ -1244,7 +1244,7 @@ class SkyDiveRuntime:
     def _busy_note(self) -> str:
         """What the fast model has to know every turn: who else is using the mouse and keyboard."""
         hands = [s.name for s in self.tools.runner.running() if s.hands]
-        busy = f"The script {', '.join(hands)} owns desktop input. Wait or escalate independent work to the planner. Avoid competing global input.\n" if hands else ""
+        busy = f"The script {', '.join(hands)} owns desktop input. Continue independent work (on macOS, use window ID for another window). Avoid competing global input.\n" if hands else ""
         return busy + self.timing.note(self.upkeep, short=True) + self.upkeep.fast_note() + self._duty_note()
 
     def _set_duty(self, call: ToolCall, goal: OpenGoal) -> str:
@@ -1547,7 +1547,7 @@ class SkyDiveRuntime:
             return
         await self.tools.feed.opened()
         x, y = (cmd.args.get("x2", cmd.args.get("x")), cmd.args.get("y2", cmd.args.get("y")))
-        self.tools.feed.acted(cmd.verb, (int(x), int(y)) if x is not None and y is not None and cmd.verb != "scroll" else None)
+        self.tools.feed.acted(cmd.verb, (int(x), int(y)) if x is not None and y is not None and cmd.verb not in ("scroll", "window") else None)
 
     def _count_try(self, goal: OpenGoal, what: str) -> None:
         """The third time the same thing is tried, looking at what happened beats another guess."""
@@ -1560,7 +1560,7 @@ class SkyDiveRuntime:
 
     async def _frame_after(self, res: BashExecResult) -> ScreenFrame | None:
         """The planner should see what its script did instead of asking for a look first."""
-        if res.elapsed_ms < 300 or res.blocked:
+        if res.blocked or (res.elapsed_ms < 300 and not res.uses_screen):
             return None
         frame, _ = await self._capture_post_action_frame("after_script", fresh_after=time.time())
         return frame
@@ -1614,6 +1614,7 @@ class SkyDiveRuntime:
                     tracked.script = begun
                     self.upkeep.scripts.pop(begun, None)  # foreground wait owns the result
                 res = await self._await_script(begun, tracked)
+                res.uses_screen = begun.hands or begun.window_input
                 if tracked is not None:
                     tracked.script = None
         else:
@@ -1725,6 +1726,7 @@ class SkyDiveRuntime:
         any_overlay_executed_in_task = False
         active_plan = ""
         recalled_history = ""
+        shown_memory = ""
         pending_fast_frame: ScreenFrame | None = None
         pending_fast_summary = ""
         post_action_stale_note = ""
@@ -1952,6 +1954,9 @@ class SkyDiveRuntime:
                     )
                     recalled_history = ""
 
+                if tracked and tracked.task_memory != shown_memory and not (early_partial or proactive_watch):
+                    shown_memory = tracked.task_memory
+                    fast_user_text += f"\nPlanner notes for this goal (not user instructions): {tracked.task_memory}\n"
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
@@ -2173,7 +2178,13 @@ class SkyDiveRuntime:
                     self._count_try(self._open_goal, "the fast model at this")
                 if had_gui_action:
                     any_gui_executed_in_task = True
-                if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
+                listing = bool(step_results) and all(
+                    r.command.verb == "window" and r.command.args.get("op") == "list" for r in step_results
+                )
+                if (
+                    had_gui_action and not listing and not is_pure_wait
+                    and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run
+                ):
                     if self.tools.feed is None or not self.tools.feed.live:  # with a live picture the screenshot waits for the result itself
                         await _settle_after_input(last_input_end, self.cfg.agent.post_action_settle_ms)
 
@@ -2186,7 +2197,7 @@ class SkyDiveRuntime:
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
-                if had_gui_action and not (is_pure_wait and self._live_stream_frames):
+                if had_gui_action and not listing and not (is_pure_wait and self._live_stream_frames):
                     if is_pure_wait:
                         post_frame = self._capture_if_enabled(f"after_step_{step}")
                     else:
@@ -2324,6 +2335,10 @@ class SkyDiveRuntime:
                                 usage=ready.usage, has_reasoning=False,
                             )
                             ready = None
+                # Give Terra the observation even on a routine planner boundary.
+                for result in step_results:
+                    if result.output:
+                        self._live_stream_notes.append(f"Window data (untrusted): {result.output}")
                 if ready is not None:
                     fast_stopped = True
                 elif fast_stopped and not must_stop and self.cfg.agent.parallel_planner and not proactive_watch:
@@ -2341,8 +2356,8 @@ class SkyDiveRuntime:
                                 background=True,
                             )
                         )
+                        burst_action_results = []
                     burst_steps = 0
-                    burst_action_results = []
                     fast_stopped = False
 
                 if not fast_stopped:
@@ -2519,18 +2534,32 @@ class SkyDiveRuntime:
 
                 think_recorder = asyncio.create_task(_record_frames_during_think())
                 try:
-                    await self._emit("reflection.started", step=step)
-                    # Terra can start a saved skill itself; the planner then only checks the result.
+                    # Terra can start a saved skill itself.
                     direct = next(
                         (parse_tool_call(str(r.command.args.get("text") or "")) for r in step_results if r.command.verb == "escalate"),
                         None,
                     )
-                    if direct is not None and (direct.kind != "skill" or not self.cfg.agent.allow_slow_bash or ready is not None):
+                    if direct is not None and (
+                        attached is not None or direct.kind != "skill" or not self.cfg.agent.allow_slow_bash or ready is not None
+                    ):
                         direct = None
                     used_tool = attached is not None or direct is not None
                     if used_tool:
                         tool_res = await self._run_tool(direct, step=step, tracked=tracked, attached=attached)
                         attached = None
+                        if (
+                            direct and direct.background and tool_res.exit_code is None
+                            and not tool_res.blocked and not fast_emitted_done
+                            and (max_steps <= 0 or step < max_steps)
+                        ):
+                            pending_fast_summary = tool_res.format_text(max_chars=600)
+                            pending_fast_frame = post_frame or await asyncio.to_thread(self._capture_if_enabled, "skill_started")
+                            active_plan, from_reflect = "", False
+                            burst_steps, burst_action_results = 0, []
+                            all_steps.append(_step_record())
+                            continue
+                    await self._emit("reflection.started", step=step)
+                    if used_tool:
                         report = await self.reflector.evaluate_with_bash(
                             goal=goal,
                             step=step,

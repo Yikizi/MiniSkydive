@@ -63,6 +63,7 @@ class Script:
     watcher: asyncio.Task[None] | None = None
     reported: bool = False
     recorded: bool = False
+    window_input: bool = False
 
     @property
     def running(self) -> bool:
@@ -257,7 +258,7 @@ class ScriptRunner:
                 lines.append(f"- {s.name}: reflex, {s.reflex}; {done}")
             elif s.running:
                 kind = "kept running until stopped" if s.keep else "ends with this task"
-                busy = "; it is using the mouse and keyboard, so do not click or type until it ends" if s.hands else ""
+                busy = "; it is using the mouse and keyboard, avoid competing global input, independent window-local work can continue" if s.hands else ""
                 lines.append(f"- {s.name}: running for {time.perf_counter() - s.started:.0f}s ({kind}{busy})")
             elif not s.reported:
                 s.reported = True
@@ -626,6 +627,7 @@ class ScriptTools:
             limit_s=call.limit_s, env=env, skill=skill_name, hands=call.hands or uses_hands,
             uses_py="$PY" in checked or "${PY}" in checked,
         )
+        script.window_input = "window_hands" in checked
         script.shown = shown
         return script
 

@@ -390,6 +390,13 @@ class _SkydiveWireExecutor:
             res = await self._local_executor().execute(cmd, frame)
             return res
 
+        if verb == "window":
+            if self._session._resolved_target() != "macos":
+                return ActionResult(cmd, ok=False, error="Window targeting requires macOS")
+            if self._session.mode == "dry-run":
+                return ActionResult(cmd, simulated=True)
+            return await self._local_executor().execute(cmd, frame)
+
         if verb in ("stroke", "circle", "ellipse", "mouse_down", "mouse_up"):
             is_android = self._session._resolved_target() == "android"
             use_frame = frame if is_android else (self._session.latest_app_frame or frame)
@@ -901,11 +908,11 @@ class SkydiveAppSession:
         if "fresh_frame" not in self.client_capabilities:
             return None
         if (feed := self.runtime.tools.feed) is not None and self._on_main_display():
-            if got := await feed.settled(self.runtime.cfg.agent.jpeg_quality):
-                jpeg, w, h = got
+            frame = await feed.settled_frame(self.runtime.cfg.agent.jpeg_quality, seq=seq, after=time.time())
+            if frame is not None:
                 ms = round((time.perf_counter() - t_cf0) * 1000.0, 1)
                 await self.emit("frame.confirmed", request_id="feed", seq=seq, ok=True, confirm_frame_ms=ms)
-                return ScreenFrame(jpeg_bytes=jpeg, width=w, height=h, seq=seq)
+                return frame
         loop = asyncio.get_running_loop()
         req_id = "fr_" + uuid.uuid4().hex[:16]
         fut: asyncio.Future[ScreenFrame | None] = loop.create_future()

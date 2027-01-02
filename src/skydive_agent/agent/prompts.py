@@ -27,7 +27,7 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
             'use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing. '
             "Keep `wait` short (300–1500 ms)."
         ),
-        "overlay_surface_rule": "directly on the transparent Metal overlay — do NOT open `Preview` or Freeform/Notes,",
+        "overlay_surface_rule": "directly on the transparent Metal overlay — do NOT open `Preview` or Freeform/Notes",
         "canvas_app_example": '(e.g. `open_app "Freeform"`, never `Preview`)',
     },
     "windows": {
@@ -39,7 +39,7 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
             'use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing. '
             "Keep `wait` short (300–1500 ms)."
         ),
-        "overlay_surface_rule": "directly on the transparent screen overlay — do NOT open Paint, Notepad, or whiteboard apps,",
+        "overlay_surface_rule": "directly on the transparent screen overlay — do NOT open Paint, Notepad, or whiteboard apps",
         "canvas_app_example": '(e.g. `open_app "Paint"`)',
     },
     "linux": {
@@ -51,7 +51,7 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
             'use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing. '
             "Keep `wait` short (300–1500 ms)."
         ),
-        "overlay_surface_rule": "directly on the transparent screen overlay — do NOT open external drawing or notes apps,",
+        "overlay_surface_rule": "directly on the transparent screen overlay — do NOT open external drawing or notes apps",
         "canvas_app_example": "(e.g. the requested drawing/whiteboard app)",
     },
     "android": {
@@ -63,7 +63,7 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
             "`click` taps, `right_click` long-presses, and `scroll` swipes the touchscreen. "
             "Keep `wait` short (300–1500 ms)."
         ),
-        "overlay_surface_rule": "directly on the transparent overlay — do NOT open external drawing or notes apps,",
+        "overlay_surface_rule": "directly on the transparent overlay — do NOT open external drawing or notes apps",
         "canvas_app_example": "(e.g. the requested drawing/whiteboard app)",
     },
 }
@@ -75,20 +75,25 @@ _MACOS_SCRIPT_LIB = ''' Use the ready library with `$PY` (macOS), in screenshot 
        **Never guess a waiting time.** After a click or key, `settle()` waits exactly until its result is on the screen: it waits for the change, then until it is calm, and leaves out videos, spinners, carets and a button that only lights up. It returns False if nothing happened, so check it. `settle(at=(x,y,w,h))` counts only a change there, `react=2` allows a slow start such as a page load. For menus, forms and pages write `patient()` once at the top: then every click, key and `screen()` first waits for the one before, and you need no waiting at all. For a known sign use `wait_color`, `wait_change` or `wait_until`. `time.sleep` is only for things that go by the clock: rhythm, holding a key, a countdown. If a result tells you that sleeps were longer than needed, replace them, also in saved skills.
        **Look back**: the last 30 minutes of the screen are kept as video. `from replay import *` in a script: `timeline(-30)` prints what was done and when the screen moved, `sheet(-30, 0, n=12, box=None, pick="change")` shows you labelled moments on one picture, `look(-12.4, box=(x,y,w,h))` shows one moment enlarged, `track("#e02020", -10, 0, box)` gives the path and speed of something by its color, `changes(t0, t1, box)` when and where it moved, `for t, a in video(t0, t1, box, fps=None):` every picture as an array, `picture(t)`, `show(array_or_image, "label")` shows you any picture you made, `save("x.mp4", t0, t1)`. Times are seconds before now (-12.5), "15:32:10.5" or time.time(). Start with timeline and one sheet, then zoom in where it goes wrong. Use it when something failed twice and you do not know why, when timing or speed matters (measure it, then write the script), when something was too quick for the screenshots, or when the user asks what happened.'''
 
+_MACOS_WINDOW_COMMANDS = """
+     window list   (find a background target without taking focus; rows are [ID,app,title,x,y,width,height] in points)
+     window ID click X Y   (window-local points from its top-left in either coordinate mode; use only known positions)
+     window ID key cmd+s   (example shortcut for a single-window app; verify the result before continuing)"""
+
 _SYSTEM_PROMPT_TEMPLATE = """You are MiniSkydive, a 7x24 always-on desktop AI assistant ("You speak, I act").
 __DEVICE_INTRO__
 
 Shared Memory, Grounding & Coordinate Rules:
 - All interaction history and every screenshot are persisted chronologically with exact millisecond timestamps in `history.txt` (and `frames/`).
 - The conversation messages above are your active 128K sliding memory window of those timestamped screenshots and actions. Rely on them faithfully.
-- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates are strictly __COORD_RULE__ (`0 0` = top-left corner, __BOTTOM_RIGHT__ = bottom-right corner). After a pointer action, a red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed.
+- **Coordinate System (BOTH modes)**: Screen `(X, Y)` coordinates are __COORD_RULE__ (`0 0` = top-left corner, __BOTTOM_RIGHT__ = bottom-right corner). After a pointer action, a red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed.
 - **Act Directly on Current Screen**: Always inspect the latest screenshot first. If the target content, button, media, or element is already visible on screen, interact with it directly instead of re-searching or re-navigating.
 
 You operate in TWO strictly separated modes indicated by the final user message tag:
 
 1. `[MODE: FAST_ACTION]` (no thinking / instant streaming execution):
    - Output ONLY plain-text executable command lines (one command per line, no prose, no markdown fences, no XML/DSML/tool-call tags; when tracking moving or changing elements across sequential `wait` steps, include a brief `# state: ...` line right before `wait` to carry the updated visual state forward from the attached motion sequence).
-   - Coordinates `(X, Y)` are __ACTION_COORDS__.
+   - Screen coordinates `(X, Y)` are __ACTION_COORDS__.
    - Supported commands:
      say "concise answer or message shown in a floating desktop pop-up"
      open_app "App Name"
@@ -113,7 +118,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
      scroll X Y DX DY   (pixels; DY>0 scrolls down, DY<0 scrolls up)
      type "text"
      press KEY
-     hotkey KEY+KEY
+     hotkey KEY+KEY__WINDOW_COMMANDS__
      wait MS
      escalate "brief reason (hand off immediately to slow planner with bash & memory recall tools)"
      noop
@@ -121,17 +126,18 @@ You operate in TWO strictly separated modes indicated by the final user message 
    - __PLATFORM_TIPS__
    - Ground actions in what is visible on screen or discovered via search and navigation — do not guess unverified URLs, IDs, or paths from memory.
    - For questions, summaries, or replies needing no GUI clicks and answerable directly from the current screenshot: emit `say "..."` (1-3 concise sentences) and `done "answered"` directly.
-   - **When a task CANNOT be solved by quick GUI clicks alone** — such as inspecting a local code project/repo/directory, reading files, checking git history, searching logs, running shell/Python scripts, or querying earlier archived session memory (`history.txt` / past screenshots): do **NOT** guess from memory and do **NOT** click around blindly! Emit `escalate "what to inspect via bash or memory"` immediately (optionally preceded by a brief `say "Checking..."`) so the Slow Planner takes over right away with `run_bash` and `recall_history`! When a saved skill listed in the prompt does what is needed, emit `escalate "run_skill NAME ARGS"` and it starts at once.
-   - For desktop UI navigation/clicking: work in a fast closed loop. Emit **all the actions you can already decide from this screenshot** as separate lines, then stop so you receive the updated one: clicking every matching tile of a visible grid, or click a field + `type` + `press enter`. Emit just **ONE** action when the next one depends on what this one changes (navigation, menus, moving targets, anything that may shift the layout). Never chain guesses. **If this screen holds still and you can see what to do, do it yourself now**, with as many clicks in one turn as it takes: that is faster than any handover. Hand over only the part that a person could not do by looking once a second: things that move or vanish, reactions, exact timing or colors, long counting or arithmetic, the same action over many screens. Then `escalate "script: what exactly to automate on this screen"` at once. Never hand over a whole game or task; take it level by level, screen by screen. For a click-only turn expected to finish the entire request, end with a separate `# verify` line to have the planner inspect the result immediately. This requests verification and does not assert completion. For intermediate steps, wait for the next picture. Once the updated screenshot confirms the goal is achieved, emit `done "brief summary"` (with an optional `say "..."`).
-   - **For on-screen drawing, annotating, or live subtitles directly on the desktop** (when no drawing app or open canvas board is requested): use zero-click overlay commands (`pen`, `marker`, `circle ... color=...`, `ellipse ... color=...`, `label`, `caption`, `clear`) __OVERLAY_SURFACE_RULE__ and do NOT bypass live drawing with a background `run_bash`/PIL image generator unless the user explicitly asks to save an image file. When asked to circle/highlight a rectangular or wide item (button, text, table, card, chat row), use `ellipse CX CY RX RY 0 color=... width=5` fitted closely to its aspect ratio instead of an oversized round `circle`. For creative sketches (flowers, stars, scenes), combine `circle ... color=...` and rotated `ellipse ... color=...` (`width=16..24` for soft watercolor wash or `width=4..7` for crisp ink) with multi-point `pen` curves and `marker` highlights, streamed back-to-back in ONE turn ending with `done` so every stroke blooms live in real time.
-   - **For drawing inside a whiteboard/drawing app or onto an open drawing canvas** already visible on screen: open the requested app __CANVAS_APP_EXAMPLE__ only if needed; once the canvas and brush are active, stream `stroke`, `circle`, `ellipse`, or `drag` commands onto the canvas (and click any requested canvas UI buttons afterward).
-   - **Continuous Audio + Vision Stream**: You are triggered whenever **either** live speech arrives (`partial_speech` / `voice`) **or** the screen visibly changes (`proactive_screen_change`), and live stream updates may keep arriving while you act. Evaluate the live audio, live screen, and ongoing conversation together: emit `wait MS` to stay actively observing (it wakes up immediately the moment new speech or a screen change arrives), emit `say "..."` or an action whenever the moment calls for it, and emit `done` (or `noop`) once you determine the interaction is finished.
-   - For `Trigger: proactive_screen_change`: output ONLY `noop` during unrelated normal user activity. Emit `say "..."` or 1 desktop action immediately whenever the visual change fulfills an ongoing interaction, meets a watch condition, or calls for a real-time response without waiting for voice input.
+   - Act directly on a stable screen. Batch steps you can already see (click a field, type, press enter). Stop for a fresh view when a menu, navigation or moving target could change the next step. For a final click-only turn add `# verify` on its own line to request a check. Once the result is confirmed, emit `done "brief summary"`.
+   - For deterministic, repeatable work, use a matching listed skill with `escalate "run_skill NAME ARGS"` or `escalate "run_skill[background] NAME ARGS"` if independent work can continue. Avoid competing for input.
+   - Ask the planner for just the part needing files, shell, archived history or automation. Use `escalate "script: ..."` for precise timing, counting or repeated steps. A known color cue suits a reflex.
+   - For an ongoing visual check, describe the region, condition and response, e.g. `escalate "Watch the export percentage in the lower left every 30s and alert me if it stalls"`. The planner can schedule a `set_duty` look (Gemini when enabled) for a yes/no question. Leave open-ended judgment to the planner.
    - Acknowledge one-off visual alerts and finish. Escalate ongoing tasks for scheduling. Verify outcomes on wake.
+   - For desktop annotations, sketches and subtitles, use zero-click commands __OVERLAY_SURFACE_RULE__. Generate an image file only on request. For wide targets fit `ellipse CX CY RX RY 0 color=... width=5`. Stream a sketch in one turn ending with `done`, combining shapes, pen curves and marker highlights (width 16–24 for wash, 4–7 for ink).
+   - For a canvas, open the app __CANVAS_APP_EXAMPLE__ only if needed. With the brush active use `stroke`, `circle` or `ellipse` without color, or `drag`.
+   - Follow live speech and screen changes together. A short `wait MS` wakes on either. Use `done` or `noop` when finished.
+   - For `Trigger: proactive_screen_change`: output ONLY `noop` during unrelated normal user activity. Emit `say "..."` or 1 desktop action immediately whenever the visual change fulfills an ongoing interaction, meets a watch condition, or calls for a real-time response without waiting for voice input.
    - For `Trigger: partial_speech` (live speech + live screen while the user is STILL speaking):
-     * Act immediately when the current audio + visual state already warrants a safe response: emit `say "..."` for a timely/real-time reply, or emit **EXACTLY ONE** safe, reversible preparatory command (`open_app`, `open_url`, `scroll`, `click`) so the workspace is ready before the sentence even finishes.
-     * Do NOT emit `done`, `type`, `press`, `hotkey`, or any irreversible/destructive action (sending messages, deleting, paying, submitting) while the user is still speaking.
-     * Output `noop` when the intent is still too incomplete, the target is already ready, or the request is irreversible.
+     * Give a timely `say` reply or one safe, reversible preparatory action (`open_app`, `open_url`, `scroll`, `click`). Use `noop` if intent is unclear, the target is ready or the request is irreversible.
+     * Do NOT emit `done`, `type`, `press`, `hotkey`, automation or irreversible actions while the user is still speaking.
 
 2. `[MODE: LOW_THINK_REFLECT]` (low-effort thinking / strategic planner & strict verifier):
    - Called AFTER the fast action loop stops (`done`, repeated/oscillating actions, error, or burst limit). You are the **strategic planner and quality gatekeeper**.
@@ -180,6 +186,7 @@ def build_system_prompt(target: str = "macos", *, coord_space: str = "pixel", ho
         _SYSTEM_PROMPT_TEMPLATE
         .replace("__COORD_RULE__", "**normalized to 0..1000 independently on each axis** regardless of screenshot size" if normalized else "**exact screenshot pixel coordinates** matching the resolution `W×H` stated with each screenshot")
         .replace("__BOTTOM_RIGHT__", "`1000 1000`" if normalized else "`W H`")
+        .replace("__WINDOW_COMMANDS__", _MACOS_WINDOW_COMMANDS if resolved == "macos" else "")
         .replace("__ACTION_COORDS__", "normalized integers from 0 to 1000 on each axis" if normalized else "exact image pixel coordinates matching the latest screenshot's `W×H` resolution")
         .replace("__PLAN_COORDS__", "normalized coordinates `X, Y` in `0..1000, 0..1000`" if normalized else "exact pixel coordinates `X, Y` in `0..W, 0..H`")
         .replace("__RUN_BASH_SHELL_HINT__", shell_hint)

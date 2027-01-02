@@ -535,3 +535,68 @@ def test_several_actions_in_one_turn(tmp_path):
         assert did[:4] == ["click 1 1", "click 2 2", "hotkey cmd+a", 'type "x"']
 
     asyncio.run(run())
+
+
+def test_terra_background_skill_continues_before_planner(tmp_path):
+    async def run():
+        async def next_move():
+            assert not llm.slow_prompts
+            assert "Still running as render" in llm.fast_prompts[-1]
+            assert rt.tools.runner.find("render").running
+            return "window 42 key cmd+s"
+
+        llm = Models(['escalate "run_skill[background] render"', next_move, 'done "ok"'], [plan(done=True)])
+        rt, did = make(tmp_path, llm, auto_capture_screen=False)
+        rt.tools.skills.save("render", "render a clip", "sleep 5")
+        try:
+            await rt.submit_text("render and save another document", wait=True)
+            assert "window 42 key cmd+s" in did
+            assert len(llm.slow_prompts) == 1
+        finally:
+            await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_terra_works_alongside_planner_script(tmp_path):
+    async def run():
+        async def save():
+            assert rt.tools.runner.find("render").running
+            assert "42" in llm.fast_prompts[-1]
+            return "window 42 key cmd+s"
+
+        async def act(cmd, frame):
+            did.append(cmd.raw)
+            return ActionResult(cmd, simulated=True, output='[[42,"Editor","Test",0,0,500,500]]'
+                                if cmd.args.get("op") == "list" else "")
+
+        start = json.loads(plan("run_bash[background,name=render,hands] sleep 5"))
+        start["update_memory"] = "keep the original"
+        llm = Models(['escalate "prepare render"', "window list", save, 'done "ok"'],
+                     [json.dumps(start), plan("save another document"), plan(done=True)])
+        rt, did = make(tmp_path, llm, auto_capture_screen=False)
+        rt.executor = CallbackExecutor(act)
+        try:
+            await rt.submit_text("render and save", wait=True)
+            assert "window 42 key cmd+s" in did
+            assert any("keep the original" in t for t in llm.fast_prompts)
+        finally:
+            await rt.aclose()
+
+    asyncio.run(run())
+
+
+def test_fast_ui_script_still_gets_visual_feedback(tmp_path):
+    async def run():
+        rt, _ = make(tmp_path, Models([], []), auto_capture_screen=False)
+        async def capture(label, *, fresh_after):
+            return "new pixels", True
+        rt._capture_post_action_frame = capture
+        result = await rt._run_tool(parse_tool_call("run_bash[hands] echo example"), step=1, tracked=None)
+        result.elapsed_ms = 25
+        assert await rt._frame_after(result) == "new pixels"
+        result.blocked = True
+        assert await rt._frame_after(result) is None
+        await rt.aclose()
+
+    asyncio.run(run())

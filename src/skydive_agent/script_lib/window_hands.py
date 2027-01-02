@@ -6,8 +6,19 @@ import Quartz as Q
 import objc
 import numpy as np
 
-import hands
-from hands import _KEYS, _MODS, _TAG, _srgb
+if __package__:
+    # The agent must not import standalone hands: it patches time.sleep globally.
+    from ..actions.esc_monitor import APP_EVENT_TAG as _TAG
+    from ..actions.executor import MAC_KEYCODES as _KEYS, MODIFIER_ALIASES
+
+    _flags = {"cmd": Q.kCGEventFlagMaskCommand, "ctrl": Q.kCGEventFlagMaskControl,
+              "alt": Q.kCGEventFlagMaskAlternate, "shift": Q.kCGEventFlagMaskShift}
+    _MODS = {alias: _flags[name] for alias, name in MODIFIER_ALIASES.items()}
+    _srgb = Q.CGColorSpaceCreateWithName(Q.kCGColorSpaceSRGB)
+    hands = None
+else:
+    import hands
+    from hands import _KEYS, _MODS, _TAG, _srgb
 
 
 class _Point(ctypes.Structure):
@@ -34,7 +45,7 @@ def windows():
 def window(target, title=None):
     """Select by window ID or unambiguous owner name and optional title substring."""
     matches = [w for w in windows()
-               if (w["id"] == target or w["app"].casefold() == str(target).casefold())
+               if (w["id"] == target or (isinstance(target, str) and w["app"].casefold() == target.casefold()))
                and (not title or title.casefold() in w["title"].casefold())]
     if len(matches) != 1:
         raise LookupError(f"Expected one window, got {len(matches)}. Choose an ID from windows().")
@@ -57,7 +68,7 @@ class Window:
         w, h = int(b["Width"]), int(b["Height"])
         # For a fully visible window reuse the authorized display feed. Never substitute
         # pixels from another window when this target is covered.
-        if feed := hands._feed():
+        if hands and (feed := hands._feed()):
             x, y = b["X"], b["Y"]
             on_display = 0 <= x < x+w <= hands.W*hands._sx and 0 <= y < y+h <= hands.H*hands._sy
             if on_display:

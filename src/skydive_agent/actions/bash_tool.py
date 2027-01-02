@@ -150,6 +150,8 @@ class BashExecResult:
     block_reason: str = ""
     pictures: list[tuple[str, bytes]] = field(default_factory=list)  # (label, JPEG) the script wants to be seen
 
+    uses_screen: bool = False
+
     def format_text(self, max_chars: int = 6000) -> str:
         if self.blocked:
             return (

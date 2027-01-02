@@ -19,6 +19,7 @@ from typing import Awaitable, Callable
 from PIL import Image
 
 from ..script_lib import calm
+from ..types import ScreenFrame
 
 MAGIC = 0x4B534D46
 HEADER = 4096
@@ -83,6 +84,11 @@ class ScreenFeed:
 
     async def settled(self, quality: int) -> tuple[bytes, int, int] | None:
         """The screen as a JPEG once the last input has had its result, or the screen is still. None without a live picture."""
+        frame = await self.settled_frame(quality)
+        return (frame.jpeg_bytes, frame.width, frame.height) if frame else None
+
+    async def settled_frame(self, quality: int, *, seq: int = 0, after: float = 0.0) -> ScreenFrame | None:
+        """Use the slot's Unix display time, never its heartbeat or JPEG encoding time."""
         if not self.live:
             return None
         await self._settle()
@@ -91,10 +97,19 @@ class ScreenFeed:
             n = self.published
             if not self._mem or not n:
                 return None
-            at = HEADER + ((n - 1) % SLOTS) * w * h * 4
+            slot = (n - 1) % SLOTS
+            entry = 64 + 16 * slot
+            number, ts = struct.unpack_from("<Qd", self._mem, entry)
+            if number != n:
+                continue
+            if not after < ts <= time.time():
+                return None  # request an on-demand capture instead
+            at = HEADER + slot * w * h * 4
             pixels = self._mem[at : at + w * h * 4]
-            if self.published - n < SLOTS - 1:
-                return await asyncio.to_thread(_jpeg, pixels, w, h, quality), w, h
+            # Swift clears the slot number before writing new pixels, then publishes it last.
+            if struct.unpack_from("<Q", self._mem, entry)[0] == n:
+                jpeg = await asyncio.to_thread(_jpeg, pixels, w, h, quality)
+                return ScreenFrame(jpeg_bytes=jpeg, width=w, height=h, seq=seq, ts=ts)
         return None
 
     async def start(self, width: int, height: int) -> str:

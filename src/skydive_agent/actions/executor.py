@@ -392,6 +392,13 @@ class MacOSExecutor:
             )
 
         try:
+            if verb == "window":
+                from .window_input import execute_window, window_targets
+
+                if cmd.args.get("op") == "list":
+                    targets = await asyncio.to_thread(window_targets)
+                    return ActionResult(cmd, output=targets, elapsed_ms=(time.perf_counter() - t0) * 1000)
+                return await execute_window(cmd)
             if verb == "wait":
                 ms = max(0, min(2_000, int(cmd.args.get("ms", 200))))
                 await asyncio.sleep(ms / 1000.0)

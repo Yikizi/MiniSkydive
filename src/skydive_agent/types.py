@@ -59,6 +59,7 @@ class ActionResult:
     elapsed_ms: float = 0.0
     simulated: bool = False
     finished_at: float = field(default_factory=time.time)
+    output: str = ""  # transient observation for the next turn
 
     def to_dict(self) -> dict[str, Any]:
         return {
