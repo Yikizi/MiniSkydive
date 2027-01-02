@@ -141,7 +141,7 @@ def decode_process_output(raw: bytes, *, platform: str | None = None) -> str:
 @dataclass
 class BashExecResult:
     command: str
-    exit_code: int
+    exit_code: int | None
     stdout: str
     stderr: str
     elapsed_ms: float
@@ -157,7 +157,7 @@ class BashExecResult:
                 f"[BLOCKED by safety guardrail: {self.block_reason}]\n"
                 "Ask the user for explicit confirmation or choose a safe alternative."
             )
-        status = "TIMEOUT" if self.timed_out else f"exit_code={self.exit_code}"
+        status = "RUNNING" if self.exit_code is None else "TIMEOUT" if self.timed_out else f"exit_code={self.exit_code}"
         header = f"$ {self.command}\n[{status} | {self.elapsed_ms:.0f}ms]"
         out = self.stdout.strip()
         err = self.stderr.strip()

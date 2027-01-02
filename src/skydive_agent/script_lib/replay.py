@@ -147,7 +147,17 @@ def events(t0=-30, t1=0) -> list[tuple[float, str]]:
                 out.append((_ts(r.get("ts"), t), f"TERRA: {raw[:120]}" + ("" if r.get("ok", True) else " FAILED")))
             if not e.get("results") and str(e.get("raw", "")).startswith("# duty"):
                 out.append((t, f"DUTY: {e['raw'][7:120]}"))
+        elif kind == "script_start":
+            out.append((t, f"SCRIPT starts: {e['name']} {e.get('skill', '')}"))
+        elif kind == "script_end":
+            out.append((t, f"SCRIPT ends after {took:.1f}s, exit {e['exit_code']}: {e['name']}"))
         elif kind == "bash":
+            # A tool reply may be a progress check. New runs record actual process boundaries.
+            if e.get("tool_result"):
+                continue
+            if str(e.get("stdout", "")).startswith("Still running as "):
+                out.append((t, f"SCRIPT in progress: {e['stdout'].split(';')[0]}"))
+                continue
             code = [s for s in str(e.get("command", "")).splitlines() if s.strip() and not re.match(r"\s*(from|import|run_bash|\$PY|PY$|#)", s)]
             out.append((t - took, f"SCRIPT starts: {' ; '.join(code)[:140] or str(e.get('command'))[:100]}"))
             out.append((t, f"SCRIPT ends after {took:.1f}s, exit {e.get('exit_code')}: {str(e.get('stdout') or e.get('stderr') or '').strip()[-100:]}"))

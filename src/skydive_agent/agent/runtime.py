@@ -291,7 +291,8 @@ class SkyDiveRuntime:
         self._user_request_count = 0
         self._active_watch_items: list[str] = []
         self._open_goal: OpenGoal | None = None
-        self.tools = ScriptTools(self.history.session_dir, patience_s=self.cfg.agent.slow_bash_timeout_s)
+        self.tools = ScriptTools(self.history.session_dir)
+        self.tools.runner.trace = self.history.trace
         self._hands_free = asyncio.Event()  # nobody else is clicking or typing, so a duty may
         self._hands_free.set()
         self._duty_lock = asyncio.Lock()
@@ -1296,6 +1297,7 @@ class SkyDiveRuntime:
         try:
             async with asyncio.timeout(15):
                 if duty.window and (now := await asyncio.to_thread(_front_window)) != duty.window:
+                    duty.yes_at = -1e9
                     duty.problem = f"{now[:60]!r} is in front instead of {duty.window[:60]!r}"
                     duty.previous = None
                     duty.last = t0 - duty.every_s + 2
@@ -1344,18 +1346,18 @@ class SkyDiveRuntime:
                                answer=duty.answer, verdict=meaning, alerted=alert)
             if alert:
                 duty.runs += 1
-                self.upkeep.due.append((f"{duty.name}: {duty.notify} ({duty.answer})", goal.text))
-                self.upkeep.ensure()
+                self.upkeep.notify((f"{duty.name}: {duty.notify} ({duty.answer})", goal.text))
             return
+        duty.last = t0  # interval between observations, including inference time
         if meaning == "yes":
             duty.yes_at = time.monotonic()
+            if self._hands_free.is_set():
+                await self._run_due_duties()
             return
-        duty.last = time.monotonic()
         if meaning == "help" and time.monotonic() - duty.helped > 60:
             duty.helped = time.monotonic()
             goal = self._open_goal
-            self.upkeep.due.append((f"{duty.name}: the duty needs you: {said[:200]}", goal.text if goal is not None else ""))
-            self.upkeep.ensure()
+            self.upkeep.notify((f"{duty.name}: the duty needs you: {said[:200]}", goal.text if goal is not None else ""))
 
     async def _duty_loop(self) -> None:
         """Covers the times when no turn of the main loop comes by: planning, scripts, waiting for the user."""
@@ -1367,7 +1369,7 @@ class SkyDiveRuntime:
                 return
             for duty in goal.duties.values():
                 now = time.monotonic()
-                if duty.look and now - duty.last >= duty.every_s and now - duty.yes_at > 8 and (duty.looking is None or duty.looking.done()):
+                if duty.look and now - duty.last >= duty.every_s and now - duty.yes_at > min(8, duty.every_s) and (duty.looking is None or duty.looking.done()):
                     duty.looking = asyncio.create_task(self._duty_look(duty))
             if self._hands_free.is_set():
                 await self._run_due_duties()
@@ -1379,15 +1381,19 @@ class SkyDiveRuntime:
             return
         async with self._duty_lock:
             for duty in list(goal.duties.values()):
-                if duty.notify or time.monotonic() - duty.last < duty.every_s:
+                if duty.notify or (not duty.look and time.monotonic() - duty.last < duty.every_s):
                     continue
-                if duty.look and time.monotonic() - duty.yes_at > 8:
+                if duty.look and time.monotonic() - duty.yes_at > min(8, duty.every_s):
                     continue  # nobody has said yes, or too long ago
                 if any(s.hands for s in self.tools.runner.running()):
+                    duty.yes_at = -1e9
                     duty.problem = "a script is using the mouse and keyboard"
                     continue
                 if duty.window and (now := await asyncio.to_thread(_front_window)) != duty.window:
+                    duty.yes_at = -1e9
                     duty.problem = f"{now[:60]!r} is in front instead of {duty.window[:60]!r}"
+                    continue
+                if goal is not self._open_goal or goal.duties.get(duty.name) is not duty:
                     continue
                 results: list[ActionResult] = []
                 if duty.tool is not None:
@@ -1512,6 +1518,22 @@ class SkyDiveRuntime:
         frame, _ = await self._capture_post_action_frame("after_script", fresh_after=time.time())
         return frame
 
+    async def _await_script(self, script: Script, goal: OpenGoal | None) -> BashExecResult:
+        """Yield to a real reminder, duty or other result, without stopping this script."""
+        if goal is not None and script.running:
+            self.upkeep.arrived.clear()
+            if not self.upkeep.due:
+                event = asyncio.create_task(self.upkeep.arrived.wait())
+                try:
+                    await asyncio.wait((script.watcher, event), return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    event.cancel()
+            if script.running:
+                script.background = True
+                self.upkeep.watch_script(script, goal)
+                return self.tools.progress(script)
+        return await self.tools.finish(script)
+
     async def _run_tool(
         self,
         call: ToolCall | None,
@@ -1533,12 +1555,20 @@ class SkyDiveRuntime:
         else:
             begun = attached
         if isinstance(begun, Script):
-            if tracked is not None:
-                tracked.script = begun
-            res = await self.tools.finish(begun)
-            if tracked is not None:
-                tracked.script = None
+            launched = attached is None and call is not None and call.kind in ("bash", "skill")
+            if tracked is not None and launched:
                 self._count_try(tracked, begun.name)
+            if launched and begun.background:
+                if tracked is not None:
+                    self.upkeep.watch_script(begun, tracked)
+                res = self.tools.progress(begun)
+            else:
+                if tracked is not None:
+                    tracked.script = begun
+                    self.upkeep.scripts.pop(begun, None)  # foreground wait owns the result
+                res = await self._await_script(begun, tracked)
+                if tracked is not None:
+                    tracked.script = None
         else:
             res = begun
         self.history.log_bash(
@@ -2663,6 +2693,8 @@ class SkyDiveRuntime:
             if tracked is not None and self._open_goal is tracked and final_status != "stopped":
                 tracked.status, tracked.touched = "paused", time.monotonic()
                 if final_status == "completed":
+                    # Explicit completion ends ordinary helpers. A scheduled pause keeps them alive.
+                    self.upkeep.scripts.clear()
                     if self.upkeep.has_work(tracked):
                         # The current turn can be done while monitoring is still owed.
                         final_status = "paused"
@@ -2680,7 +2712,10 @@ class SkyDiveRuntime:
                 if final_status == "max_steps":
                     await self._say(step, f"I've paused after {step} steps and it isn't finished yet. Say go on and I'll continue.")
             if acted_any and final_status != "stopped" and (self._open_goal is None or self._open_goal is tracked):
-                await self.tools.runner.stop_task(reflexes=self._open_goal is None)  # kept scripts go on
+                await self.tools.runner.stop_task(
+                    reflexes=self._open_goal is None,
+                    preserve=self.upkeep.scripts if final_status == "paused" and not pause_reason else (),
+                )
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":

@@ -61,7 +61,7 @@ class App:
 
 def run(tmp_path, app, body, busy=lambda: True):
     async def go():
-        tools = ScriptTools(tmp_path, patience_s=20)
+        tools = ScriptTools(tmp_path)
         tools.screen, tools.feed = (W, H), ScreenFeed(app.emit, busy=busy)
         code = "$PY - <<'PY'\nfrom hands import *\nimport hands\n" + textwrap.dedent(body) + "\nPY"
         script = await tools.begin(ToolCall("bash", body=code))

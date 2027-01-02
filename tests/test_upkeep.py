@@ -117,6 +117,32 @@ def test_a_duty_that_looks_first(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_fast_look_acts_on_fresh_yes_only(tmp_path, monkeypatch):
+    async def run():
+        buf = io.BytesIO()
+        Image.new("RGB", (100, 100), "white").save(buf, "JPEG")
+        model = Models([], [])
+        async def look(question, jpeg):
+            return "yes"
+        model.look = look
+        rt, did = make(tmp_path, model, frames=lambda seq: ScreenFrame(buf.getvalue(), 100, 100))
+        goal = rt._open_goal = OpenGoal("test")
+        monkeypatch.setattr(rt, "_ensure_duty_loop", lambda: None)
+        monkeypatch.setattr("skydive_agent.agent.runtime._front_window", lambda: "test")
+        rt._set_duty(parse_tool_call('set_duty test every=0.15 look="Ready?": click 1 1'), goal)
+        duty = goal.duties["test"]
+        rt._hands_free.clear()
+        await rt._duty_look(duty)
+        duty.yes_at -= 0.2
+        rt._hands_free.set()
+        await rt._run_due_duties()
+        assert did == []
+        await rt._duty_look(duty)
+        assert did == ["click 1 1"]
+        await rt.aclose()
+    asyncio.run(run())
+
+
 def test_a_restart_forgets_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr("skydive_agent.agent.runtime._front_window", lambda: "Helium | Game")
 

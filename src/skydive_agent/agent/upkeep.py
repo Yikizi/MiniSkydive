@@ -13,7 +13,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
-from ..actions.scripts import ToolCall, parse_tool_call
+from ..actions.scripts import Script, ToolCall, parse_tool_call
 
 if TYPE_CHECKING:
     from .runtime import OpenGoal, SkyDiveRuntime
@@ -47,6 +47,8 @@ class Upkeep:
         self._saved: str | None = None
         self._saved_at = 0.0
         self._closed = False
+        self.scripts: dict[Script, OpenGoal] = {}
+        self.arrived = asyncio.Event()
         self.delegates: dict[asyncio.Task, OpenGoal] = {}
 
     # ---------------------------------------------------------------- set and drop
@@ -74,14 +76,37 @@ class Upkeep:
         self.save()
         return f"Reminder set. {self.reminders[call.name].describe()[2:]}{forecast}"
 
+    def notify(self, item: tuple[str, str]) -> None:
+        self.due.append(item)
+        self.arrived.set()
+        self.ensure()
+
+    def watch_script(self, script: Script, goal: "OpenGoal") -> None:
+        if script in self.scripts or script.keep:
+            return
+        self.scripts[script] = goal
+
+        def finished(_):
+            owner = self.scripts.pop(script, None)
+            if owner is not goal or self._closed or self.rt._open_goal is not goal or script.stopped:
+                return
+            result = script.result()
+            self.rt.tools.record_result(script, result)
+            tail = (result.stdout or result.stderr).strip()[-300:]
+            self.notify((f"Script {script.name} ended, exit {result.exit_code}. Output: {tail}", goal.text))
+
+        if script.finished.is_set():
+            finished(None)
+        else:
+            script.watcher.add_done_callback(finished)
+
     def watch_reflex(self, script, goal: "OpenGoal") -> None:
         """Deliver the outcome once, including a fast exit before begin() returned."""
         def finished(_):
             if self._closed or script.stopped or self.rt._open_goal is not goal:
                 return
             result = "failed or expired" if script.exit_code else "ended"
-            self.due.append((f"Reflex {script.name} {result}. Verify the outcome before retrying.", goal.text))
-            self.ensure()
+            self.notify((f"Reflex {script.name} {result}. Verify the outcome before retrying.", goal.text))
         if not script.running:
             finished(None)
         elif script.watcher:
@@ -106,8 +131,7 @@ class Upkeep:
             self.rt.history.trace("delegate_result", question=question, answer=answer, usage=usage,
                                   outcome=outcome, elapsed_ms=round((time.monotonic()-start)*1000))
             if goal is self.rt._open_goal and not self._closed:
-                self.due.append((f"Delegate advice for {question}: {answer}", goal.text))
-                self.ensure()
+                self.notify((f"Delegate advice for {question}: {answer}", goal.text))
 
         self.rt.history.trace("delegate_start", question=question, words=len(question.split()))
         task = asyncio.create_task(run())
@@ -126,12 +150,14 @@ class Upkeep:
         ))
 
     def pending(self, goal: "OpenGoal") -> bool:
-        return (any(owner is goal and not t.done() for t, owner in self.delegates.items())
+        return (goal in self.scripts.values()
+                or any(owner is goal and not t.done() for t, owner in self.delegates.items())
                 or any(r.goal == goal.text for r in self.reminders.values())
                 or any(g == goal.text for _, g in self.due))
 
     def retire(self, goal: "OpenGoal") -> None:
         """A replaced task must not wake the new one. Keep unrelated user alarms."""
+        self.scripts = {s: g for s, g in self.scripts.items() if g is not goal}
         self.cancel_delegates(goal)
         self.reminders = {n: r for n, r in self.reminders.items()
                           if r.goal != goal.text}
@@ -168,6 +194,7 @@ class Upkeep:
     def clear(self) -> None:
         self.cancel_delegates()
         self.reminders.clear()
+        self.scripts.clear()
         self.due.clear()
         self.save()
 
@@ -217,7 +244,7 @@ class Upkeep:
             else:
                 del self.reminders[r.name]
             if not any(t.startswith(f"{r.name}: ") for t, _ in self.due):
-                self.due.append((f"{r.name}: {r.text}", r.goal))
+                self.notify((f"{r.name}: {r.text}", r.goal))
             print(f"[REMIND] {r.name} is due", flush=True)
         # A duty can expire or be dropped while the parent is asleep.
         if (goal and goal.status == "paused" and goal.waiting == "scheduled"

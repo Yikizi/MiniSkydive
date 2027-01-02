@@ -2278,8 +2278,12 @@ class MiniSkydiveWindowsClient(RichWindowsUIMixin):
                                 try:
                                     blk = max(256, int(round(rate_try * 0.04)))
                                     with sd.RawInputStream(device=device, samplerate=rate_try, blocksize=blk, channels=1, dtype="int16", callback=cb):
-                                        if hasattr(sd, "query_devices"):
-                                            print("[WIN-AUDIO]", sd.query_devices(device, "input")["name"], rate_try, flush=True)
+                                        # Device metadata is optional once the audio stream is open.
+                                        try:
+                                            label = sd.query_devices(device, "input")["name"]
+                                        except Exception:
+                                            label = "default" if device is None else str(device)
+                                        print("[WIN-AUDIO]", label, rate_try, flush=True)
                                         last_audio = time.monotonic()
                                         last_report = last_audio
                                         peak = 0

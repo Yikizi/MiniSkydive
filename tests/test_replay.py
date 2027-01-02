@@ -51,7 +51,7 @@ def run(tools, code):
 
 @pytest.fixture
 def tools(tmp_path):
-    start = round(time.time() - 20, 3)
+    start = int(time.time()) - 20  # fixture click is at a fixed .250 fraction
     film(tmp_path / "video", start)
     rows = [
         {"ts": start + 0.5, "kind": "user_input", "source": "voice", "text": "park the car"},
@@ -87,6 +87,22 @@ print("CUT", next(video({s} + 1, {s} + 2, box=(10, 20, 30, 40)))[1].shape)
     five, all_ = (int(v) for v in out.split("FPS ")[1].split()[:2])
     assert 49 <= five <= 53 and 295 <= all_ <= 303
     assert "CUT (40, 30, 3)" in out
+
+
+def test_progress_is_not_an_exit(tmp_path):
+    tools = ScriptTools(tmp_path)
+    t = time.time() - 12
+    rows = [
+        dict(ts=t, kind="bash", stdout="Still running as old; it goes on.", exit_code=0),
+        dict(ts=t+1, kind="script_start", name="current"),
+        dict(ts=t+2, kind="bash", tool_result=True, exit_code=None),
+        dict(ts=t+3, kind="script_end", name="current", elapsed_ms=2000, exit_code=7),
+    ]
+    (tmp_path / "events.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    res = run(tools, "timeline(-20, screen=False)")
+    assert "in progress" in res.stdout
+    assert res.stdout.count("SCRIPT ends") == 1
+    assert "exit 7: current" in res.stdout
 
 
 def test_it_shows_pictures_and_a_timeline(tools):

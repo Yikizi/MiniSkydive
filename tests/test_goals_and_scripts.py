@@ -279,10 +279,16 @@ def test_new_task_ends_the_script(tmp_path):
 def test_only_kept_scripts_stay_after_the_task(tmp_path):
     async def run():
         kept, plain = tmp_path / "kept", tmp_path / "plain"
+
+        async def finish_when_running():
+            await until(_ticking(plain))
+            await until(_ticking(kept))
+            return plan(done=True)
+
         llm = Models(['escalate "go"'], [
             plan(f"run_bash[keep,name=watcher] {TICK.format(f=kept)}"),
             plan(f"run_bash[background,name=helper] {TICK.format(f=plain)}"),
-            plan(done=True),
+            finish_when_running,
         ])
         rt, _ = make(tmp_path, llm)
         await rt.submit_text("watch", wait=True)
@@ -355,20 +361,67 @@ def test_tool_call_grammar():
     assert parse_tool_call("1. Click the button") is None
 
 
-def test_slow_script_goes_on_instead_of_being_cut_off(tmp_path):
+def test_live_script_only_counts_once(tmp_path):
     async def run():
-        tools = ScriptTools(tmp_path, patience_s=0.2)
-        s = await tools.begin(parse_tool_call("run_bash[name=long] echo early; sleep 0.6; echo late"))
-        res = await tools.finish(s)
-        assert "Still running as long" in res.stdout and "early" in res.stdout and s.running
-        assert "long: running" in tools.note()
-        tools.patience_s = 5
-        assert "late" in (await tools.finish(await tools.begin(parse_tool_call("wait_script long")))).stdout
-
+        from skydive_agent.agent.runtime import OpenGoal
+        rt, _ = make(tmp_path, Models([], []))
+        goal = rt._open_goal = OpenGoal("test")
+        async def tool(line):
+            return await rt._run_tool(parse_tool_call(line), step=1, tracked=goal)
+        start = await tool("run_bash[background,name=long] sleep 0.3; echo late")
+        assert start.exit_code is None
+        assert rt.upkeep.pending(goal)
+        assert (await tool("check_script long")).exit_code is None
+        assert "late" in (await tool("wait_script long")).stdout
+        await asyncio.sleep(0)
+        assert goal.tries == {"long": 1}
+        assert not rt.upkeep.pending(goal)
+        await rt.aclose()
     asyncio.run(run())
 
 
-# ------------------------------------------------------------------ duties, parallel planner, several actions
+def test_background_wakes_paused_goal(tmp_path):
+    async def run():
+        llm = Models(['escalate "go"'], [
+            plan("run_bash[background,name=work] sleep 0.25; echo result42"),
+            plan(go=False),
+        ])
+        rt, _ = make(tmp_path, llm)
+        await rt.submit_text("work", wait=True)
+        assert rt._open_goal.waiting == "scheduled"
+        await until(lambda: any("result42" in p for p in llm.fast_prompts))
+        await rt.aclose()
+    asyncio.run(run())
+
+
+def test_reminder_interrupts_wait_without_ending_script(tmp_path):
+    async def run():
+        from skydive_agent.agent.runtime import OpenGoal
+        rt, _ = make(tmp_path, Models([], []))
+        goal = rt._open_goal = OpenGoal("test")
+        rt._state = "running"  # the active planner consumes queued events
+        task = asyncio.create_task(rt._run_tool(
+            parse_tool_call("run_bash[name=work] sleep 0.6; exit 7"), step=1, tracked=goal))
+        await until(lambda: goal.script is not None)
+        rt.upkeep.notify(("inspect progress", goal.text))
+        assert (await task).exit_code is None
+        assert rt.tools.runner.find("work").running
+        rt.upkeep.note()
+        await until(lambda: bool(rt.upkeep.due))
+        assert "exit 7" in rt.upkeep.note()
+        assert goal.tries == {"work": 1}
+        events = [json.loads(l) for l in (rt.history.session_dir / "events.jsonl").read_text().splitlines()]
+        assert [e["exit_code"] for e in events if e["kind"] == "script_end"] == [7]
+        await rt.aclose()
+    asyncio.run(run())
+
+
+def test_fast_visual_interval():
+    duty = parse_tool_call('set_duty chest every=0.15 look="Chest?": click 1 1')
+    assert duty.every_s == 0.15
+
+
+
 def test_duty_is_done_while_the_planner_thinks(tmp_path):
     """Paul has to be fed also when Astra needs 20 seconds for something else."""
     async def run():

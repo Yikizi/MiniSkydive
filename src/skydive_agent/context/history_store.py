@@ -740,13 +740,13 @@ class HistoryStore:
         self,
         command: str,
         *,
-        exit_code: int,
+        exit_code: int | None,
         elapsed_ms: float,
         stdout: str,
         stderr: str,
         blocked: bool = False,
     ) -> None:
-        status = "BLOCKED" if blocked else f"exit={exit_code}"
+        status = "BLOCKED" if blocked else "RUNNING" if exit_code is None else f"exit={exit_code}"
         self._append_line(f"[{format_ts()}] [SLOW_BASH {status} {elapsed_ms:.1f}ms] $ {command}")
         out_preview = (stdout or "").strip().replace("\n", " | ")[:240]
         err_preview = (stderr or "").strip().replace("\n", " | ")[:240]
@@ -756,6 +756,7 @@ class HistoryStore:
             self._append_line(f"  - stderr: {err_preview}")
         self._append_event(
             "bash",
+            tool_result=True,
             command=command,
             exit_code=exit_code,
             blocked=blocked,

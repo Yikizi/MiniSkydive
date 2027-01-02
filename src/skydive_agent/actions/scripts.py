@@ -62,6 +62,7 @@ class Script:
     finished: asyncio.Event = field(default_factory=asyncio.Event)
     watcher: asyncio.Task[None] | None = None
     reported: bool = False
+    recorded: bool = False
 
     @property
     def running(self) -> bool:
@@ -106,6 +107,7 @@ def _signal_group(pid: int, sig: int) -> bool:
 class ScriptRunner:
     def __init__(self) -> None:
         self._scripts: list[Script] = []
+        self.trace = None
         self._count = 0
         self.warm: WarmPython | None = None  # a Python that is already loaded, for scripts that use $PY
         self.winwarm = None
@@ -134,10 +136,7 @@ class ScriptRunner:
             if code is not None:
                 self.winwarm=self.winwarm or WinWarm()
                 script.proc=await self.winwarm.run(code,env,cwd)
-                self._scripts=[s for s in self._scripts if s.running or not s.reported][-20:]
-                self._scripts.append(script)
-                script.watcher=asyncio.create_task(self._watch(script))
-                return script
+                return self._track(script)
         if self.warm is not None and env and uses_py:
             script.spare = self.warm.take(env)
             if script.spare is not None:
@@ -151,13 +150,20 @@ class ScriptRunner:
             env={**os.environ, **env} if env else None,
             **group,
         )
-        self._scripts = [s for s in self._scripts if s.running or not s.reported][-20:]
+        return self._track(script)
+
+    def _track(self, script: Script) -> Script:
+        # Bound completed history only. A long-running helper must remain stoppable.
+        recent = [s for s in self._scripts if not s.running and not s.reported][-20:]
+        self._scripts = [s for s in self._scripts if s.running or s in recent]
         self._scripts.append(script)
         script.watcher = asyncio.create_task(self._watch(script))
         return script
 
     async def _watch(self, script: Script) -> None:
         proc = script.proc
+        if self.trace:
+            self.trace("script_start", name=script.name, skill=script.skill, background=script.background)
         pumps = [
             asyncio.create_task(_pump(proc.stdout, script.out)),
             asyncio.create_task(_pump(proc.stderr, script.err)),
@@ -186,6 +192,9 @@ class ScriptRunner:
                     if _signal_group(spare.proc.pid, 0):
                         self._leftover.add(spare.proc.pid)  # something the script started and left running
             script.finished.set()
+            if self.trace:
+                self.trace("script_end", name=script.name, exit_code=script.exit_code, stopped=script.stopped,
+                           timed_out=script.timed_out, elapsed_ms=round(script.elapsed_ms, 1))
 
     async def _kill(self, script: Script) -> None:
         pid = script.proc.pid
@@ -213,13 +222,13 @@ class ScriptRunner:
                 await asyncio.wait_for(s.finished.wait(), timeout=1.0)
         return [s.name for s in live]
 
-    async def stop_task(self, *, reflexes: bool = False) -> list[str]:
+    async def stop_task(self, *, reflexes: bool = False, preserve=()) -> list[str]:
         """End everything the current task started, except scripts that were explicitly kept. Reflexes also stay while
         the task only waits; they end with it."""
         for pid in self._leftover:
             _signal_group(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         self._leftover.clear()
-        return await self.stop([s for s in self._scripts if (reflexes if s.reflex else not s.keep)])
+        return await self.stop([s for s in self._scripts if s not in preserve and (reflexes if s.reflex else not s.keep)])
 
     async def stop_all(self) -> list[str]:
         await self.stop_task()
@@ -416,7 +425,7 @@ def parse_tool_call(plan: str) -> ToolCall | None:
         look = re.search(r'look="([^"]+)"', m.group(3), re.I)
         at = re.search(r"at=(\d+),(\d+),(\d+),(\d+)", m.group(3), re.I)
         return ToolCall(
-            "set_duty", body=m.group(4).strip(), name=m.group(1).lower(), every_s=max(5.0 if look else 0.3, float(m.group(2))),
+            "set_duty", body=m.group(4).strip(), name=m.group(1).lower(), every_s=max(0.1 if look else 0.3, float(m.group(2))),
             look=look.group(1).strip() if look else "", at=tuple(int(v) for v in at.groups()) if at else None, line=text,  # type: ignore[arg-type]
         )
     if m := _REMIND.match(text):
@@ -475,9 +484,8 @@ def _shown_pictures(script: Script) -> list[tuple[str, bytes]]:
 class ScriptTools:
     """Carries out the planner's tool calls."""
 
-    def __init__(self, cwd: str | Path, *, patience_s: float = 30.0):
+    def __init__(self, cwd: str | Path):
         self.cwd = Path(cwd)
-        self.patience_s = patience_s  # then a script goes on in the background; it is not cut off
         self.screen: tuple[int, int] = (0, 0)
         self.notices: list[str] = []
         self.runner = ScriptRunner()
@@ -523,7 +531,7 @@ class ScriptTools:
         return BashExecResult(what, 0 if ok else 1, text if ok else "", "" if ok else text, 0.0)
 
     async def begin(self, call: ToolCall) -> Script | BashExecResult:
-        """Start the call. A foreground script comes back running; anything else comes back answered."""
+        """Start the call. Return the launched script or the immediate result of a control command."""
         if call.kind in ("bash", "skill"):
             return await self._run(call)
         if call.kind == "set_reflex":
@@ -548,12 +556,13 @@ class ScriptTools:
         script = self.runner.find(call.name)
         if script is None:
             return self._say(call, "No such script.", ok=False)
-        if call.kind == "wait" and script.running:
+        if call.kind == "wait":
             return script
-        if not script.running:
-            script.reported = True
+        if script.running:
+            return self.progress(script)
+        script.reported = True
         res = script.result()
-        state = "still running" if script.running else f"ended, exit_code={script.exit_code}"
+        state = f"ended, exit_code={script.exit_code}"
         return self._say(call, f"{state}\n{(res.stdout + res.stderr)[-4000:]}")
 
     async def _reflex(self, call: ToolCall) -> BashExecResult:
@@ -618,33 +627,28 @@ class ScriptTools:
             uses_py="$PY" in checked or "${PY}" in checked,
         )
         script.shown = shown
-        if not call.background:
-            return script
-        with suppress(TimeoutError):  # a script that breaks at once should say so now
-            await asyncio.wait_for(script.finished.wait(), timeout=0.8)
-        if not script.running:
-            return await self.finish(script)
-        kind = "until stop_script, Esc twice or quitting" if script.keep else "until this task ends"
-        return self._say(call, f"{script.name} is running in the background {kind}.")
+        return script
+
+    @staticmethod
+    def progress(script: Script) -> BashExecResult:
+        partial = script.result()
+        return BashExecResult(script.command, None,
+                              f"Still running as {script.name} in the background. Output so far:\n{partial.stdout[-3000:]}",
+                              partial.stderr[-1000:], partial.elapsed_ms)
 
     async def finish(self, script: Script) -> BashExecResult:
-        with suppress(TimeoutError):
-            await asyncio.wait_for(script.finished.wait(), timeout=self.patience_s)
-        if script.running:
-            script.background = True
-            so_far = script.result()
-            return BashExecResult(
-                script.command, 0,
-                f"Still running as {script.name}; it goes on. `wait_script {script.name}`, `check_script {script.name}` or "
-                f"`stop_script {script.name}`.\nOutput so far:\n{so_far.stdout[-3000:]}",
-                so_far.stderr[-1000:], so_far.elapsed_ms,
-            )
         res = await self.runner.wait(script)
+        self.record_result(script, res)
         res.pictures = _shown_pictures(script)
+        return res
+
+    def record_result(self, script: Script, res: BashExecResult) -> None:
+        if script.recorded:
+            return
+        script.recorded = True
         ok = res.exit_code == 0 and not res.timed_out
         if script.skill:
             if not script.stopped:
                 self.skills.record(script.skill, ok=ok, elapsed_ms=res.elapsed_ms)
         elif ok:
             self._last_ok = self._ok[script.name] = script.command
-        return res
