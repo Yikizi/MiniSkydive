@@ -142,3 +142,24 @@ def test_claps():
     noise = rng.normal(0, 0.2, 4800)  # starts sharply, but stays
     voice = 0.2 * np.sign(np.sin(2 * np.pi * 140 * t)) * np.minimum(1, t / 0.03)
     assert hear((0.5, thump)) == [] and hear((0.5, noise)) == [] and hear((0.5, voice), (0.8, voice)) == []
+
+
+def test_command_order_across_live_transcript_updates(tmp_path):
+    async def go():
+        rt, did = make(tmp_path, Models([], []))
+        for word, key in [("edasi", "w"), ("vasakule", "a"), ("hüppa", "space"), ("stopp", "s")]:
+            rt.cues.set(key, word, f"press {key}", save=False)
+        seen = {}
+        phrase = "edasi hüppa vasakule stopp"
+        for text in ("edasi hüppa", phrase, phrase):
+            assert rt.cues.hear(text, seen)
+        await asyncio.gather(*rt.cues._tasks)
+        assert did == ["press w", "press space", "press a", "press s"]
+        assert rt.cues.only_codewords(phrase)
+        for text in ("ära hüppa", "don't stopp", "miks edasi", "palun ära hüppa"):
+            assert not rt.cues.hear(text, {})
+            assert not rt.cues.only_codewords(text)
+        assert not rt.cues.only_codewords("edasi mis toimub")
+        await rt.aclose()
+
+    asyncio.run(go())

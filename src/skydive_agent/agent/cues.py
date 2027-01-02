@@ -24,7 +24,8 @@ if TYPE_CHECKING:
 MAX_CUES = 20
 GOAL = re.compile(r"(?:^|\s+else\s+)goal:\s*(.+)$", re.I | re.S)  # `goal: X`, or `run_skill Y else goal: X`
 SOUNDS = {"clap": "clap", "double clap": "double clap", "clap clap": "double clap"}  # heard="[double clap]"
-LEAD_WORDS = 2  # "okay banana" is meant, "every time I say banana" is talk about it
+# Only explicit cues take the immediate path. Leave ordinary speech to the voice model.
+FILLERS = {"ok", "okay", "okei", "palun", "please", "hey", "hei"}
 QUICK = {"partial_min_ms": 240, "partial_interval_ms": 120, "partial_in_pause": True}
 
 
@@ -135,38 +136,44 @@ class Cues:
                 self._go(cue)
 
     def _go(self, cue: Cue) -> None:
-        task = asyncio.create_task(self._fire(cue))
+        task = asyncio.create_task(self._fire(cue, time.perf_counter()))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    def _match(self, text: str) -> tuple[list[Cue], bool]:
+        """Read a command prefix in speech order, preferring the longest complete phrase."""
+        words = _plain(text).split()
+        choices = sorted(((c.word.split(), c) for c in self.cues.values() if not c.word.startswith("[")),
+                         key=lambda item: -len(item[0]))
+        found = []
+        i = 0
+        while i < len(words):
+            for phrase, cue in choices:
+                if words[i:i + len(phrase)] == phrase:
+                    found.append(cue)
+                    i += len(phrase)
+                    break
+            else:
+                if words[i] not in FILLERS:
+                    return found, False
+                i += 1
+        return found, bool(found)
+
     def hear(self, text: str, seen: dict[str, int]) -> bool:
-        """`text` is all of what the user is saying so far, `seen` what this utterance has already set off. True if it holds a codeword."""
-        said, found = f" {_plain(text)} ", False
-        for cue in self.cues.values():
-            if cue.word[0] == "[":
-                continue
-            count = 0
-            for m in re.finditer(rf"(?= {re.escape(cue.word)} )", said):
-                before = said[: m.start()].split()
-                others = [w for w in before if w not in cue.word.split()]
-                count += len(others) <= LEAD_WORDS
-            if not count:
-                continue
-            found = True
-            for _ in range(count - seen.get(cue.name, 0)):
+        """ASR revises the whole utterance. Dispatch newly heard occurrences only."""
+        matches, _ = self._match(text)
+        counts: dict[str, int] = {}
+        for cue in matches:
+            counts[cue.name] = counts.get(cue.name, 0) + 1
+            if counts[cue.name] > seen.get(cue.name, 0):
+                seen[cue.name] = counts[cue.name]
                 self._go(cue)
-            seen[cue.name] = max(count, seen.get(cue.name, 0))
-        return found
+        return bool(matches)
 
     def only_codewords(self, text: str) -> bool:
-        said = f" {_plain(text)} "
-        for cue in self.cues.values():
-            while f" {cue.word} " in said:
-                said = said.replace(f" {cue.word} ", "  ", 1)
-        return len(said.split()) <= LEAD_WORDS and bool(self.cues)
+        return self._match(text)[1]
 
-    async def _fire(self, cue: Cue) -> None:
-        t0 = time.perf_counter()
+    async def _fire(self, cue: Cue, t0: float) -> None:
         cue.fired += 1
         results = []
         try:
@@ -183,6 +190,8 @@ class Cues:
         except Exception as exc:
             cue.problem = str(exc)[:120] or type(exc).__name__
         print(f"[CUE] {cue.name} ({cue.word}) done in {(time.perf_counter() - t0) * 1000:.0f} ms: {cue.problem or 'ok'}", flush=True)
+        self.rt.history.trace("cue_result", name=cue.name, ok=not cue.problem,
+                              dispatch_to_result_ms=round((time.perf_counter() - t0) * 1000, 1))
         self.rt.history.log_actions(0, f"# codeword {cue.word}: {cue.body}", results)
         if cue.goal and (cue.problem or not (cue.tool or cue.commands)):
             tried = f" The usual way for it failed just now ({cue.problem})." if cue.problem else ""
