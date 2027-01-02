@@ -470,7 +470,12 @@ def test_macos_helpers_and_skydive_command_translation():
     assert abs(len(pcm16) - 1600 * 2) <= 4
 
 
-def test_skydive_session_text_and_live_vad_asr_roundtrip(tmp_path):
+def test_skydive_session_text_and_live_vad_asr_roundtrip(tmp_path, monkeypatch):
+    # This client must receive wire commands even with a real game open on the host.
+    from skydive_agent.actions.executor import MacOSExecutor
+    async def no_local_input(*args, **kwargs):
+        pytest.fail("wire-only session tried to send native input")
+    monkeypatch.setattr(MacOSExecutor, "execute", no_local_input)
     llm = StubDualModeLLM()
     asr = MockASR("Click center and type test")
     cfg = AppConfig(vad=VADConfig(backend="energy", start_ms=60, hangover_ms=150, speech_dbfs=-30.0))

@@ -377,6 +377,7 @@ class MacOSExecutor:
         self.coord_space = coord_space
         self.display_target = display_target
         self._held = None
+        self.input_pid: Callable[[], int | None] | None = None
 
     def release_inputs(self) -> None:
         if self._held is not None:
@@ -425,14 +426,15 @@ class MacOSExecutor:
                     "Enable your Terminal/Python in System Settings -> Privacy & Security -> Accessibility."
                 )
 
+            pid = self.input_pid() if self.input_pid else None
             if verb in ("hold", "release", "look"):
                 if self._held is None:
                     from .held_input import HeldInput
 
                     self._held = HeldInput()
-                self._held.execute(verb, cmd.args)
+                self._held.execute(verb, cmd.args, pid=pid)
             else:
-                await asyncio.to_thread(self._exec_quartz_sync, verb, cmd.args, frame)
+                await asyncio.to_thread(self._exec_quartz_sync, verb, cmd.args, frame, pid)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
         except Exception as exc:
             return ActionResult(
@@ -505,9 +507,10 @@ class MacOSExecutor:
         if self.app_open_wait_ms > 0:
             await asyncio.sleep(self.app_open_wait_ms / 1000.0)
 
-    def _exec_quartz_sync(self, verb: str, args: dict[str, Any], frame: ScreenFrame | None = None) -> None:
+    def _exec_quartz_sync(self, verb: str, args: dict[str, Any], frame: ScreenFrame | None = None, pid=None) -> None:
         import Quartz
 
+        post, dest = (Quartz.CGEventPostToPid, pid) if pid else (Quartz.CGEventPost, Quartz.kCGHIDEventTap)
         bounds = get_macos_logical_bounds(self.display_target, frame=frame)
 
         def _pt(x: Any, y: Any) -> tuple[float, float]:
@@ -518,7 +521,7 @@ class MacOSExecutor:
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
             if click_state > 1:
                 Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventClickState, click_state)
-            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            post(dest, ev)
 
         if verb == "move":
             px, py = _pt(args["x"], args["y"])
@@ -671,31 +674,32 @@ class MacOSExecutor:
             # Standard convention: dy > 0 scrolls down, dy < 0 scrolls up; Quartz pixel unit uses negative = down.
             ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitPixel, 2, -dy, -dx)
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
-            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            post(dest, ev)
             return
 
         if verb == "type":
             text = str(args.get("text", ""))
             if not text:
                 return
-            self._type_text_sync(text)
+            self._type_text_sync(text, pid)
             return
 
         if verb in ("press", "hotkey"):
             keys = [str(k).strip().lower() for k in args.get("keys", []) if str(k).strip()]
             if not keys:
                 raise ValueError(f"{verb} requires at least one key")
-            self._press_keys_sync(keys)
+            self._press_keys_sync(keys, pid)
             return
 
         raise ValueError(f"unsupported action verb: {verb!r}")
 
-    def _type_text_sync(self, text: str) -> None:
+    def _type_text_sync(self, text: str, pid=None) -> None:
         import Quartz
+        post, dest = (Quartz.CGEventPostToPid, pid) if pid else (Quartz.CGEventPost, Quartz.kCGHIDEventTap)
 
         # For non-ASCII (Chinese/emoji) or multi-line text, clipboard paste + restore is universally reliable
         if (not text.isascii()) or ("\n" in text) or len(text) > 48:
-            _CLIPBOARD.paste(text, lambda: self._press_keys_sync(["cmd", "v"]))
+            _CLIPBOARD.paste(text, lambda: self._press_keys_sync(["cmd", "v"], pid))
             return
 
         # Fast direct Unicode injection for short ASCII strings
@@ -705,15 +709,15 @@ class MacOSExecutor:
             Quartz.CGEventSetFlags(down, 0)
             Quartz.CGEventSetIntegerValueField(down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
             Quartz.CGEventKeyboardSetUnicodeString(down, len(ch), ch)
-            Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+            post(dest, down)
             up = Quartz.CGEventCreateKeyboardEvent(None, 0, False)
             Quartz.CGEventSetFlags(up, 0)
             Quartz.CGEventSetIntegerValueField(up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
             Quartz.CGEventKeyboardSetUnicodeString(up, len(ch), ch)
-            Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+            post(dest, up)
             time.sleep(0.008)
 
-    def _press_keys_sync(self, keys: list[str]) -> None:
+    def _press_keys_sync(self, keys: list[str], pid=None) -> None:
         import Quartz
 
         flag_map = {
@@ -744,7 +748,9 @@ class MacOSExecutor:
         if self._held and keycode in self._held.down:
             raise ValueError("Release the held key before tapping it")
         post, destination = Quartz.CGEventPost, Quartz.kCGHIDEventTap
-        if keycode == MAC_KEYCODES["space"] and flags & flag_map["ctrl"]:
+        if pid:
+            post, destination = Quartz.CGEventPostToPid, pid
+        elif keycode == MAC_KEYCODES["space"] and flags & flag_map["ctrl"]:
             # Route both edges past global hotkeys, even if focus changes mid-tap.
             from .held_input import _front
 

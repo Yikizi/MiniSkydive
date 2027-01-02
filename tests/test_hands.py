@@ -229,3 +229,11 @@ def test_read(monkeypatch):
     got = hands.read(500, 80, 260, 60)
     assert [t for t, _, _ in got] == ["12.7 metres"] and abs(got[0][1] - 615) < 12 and abs(got[0][2] - 112) < 8
     assert [t for t, _, _ in hands.read()] == ["12.7 metres", "Press Space to restart"]
+
+
+def test_script_targets_game_without_typing_in_bar(monkeypatch, posted):
+    target = []
+    monkeypatch.setenv("HANDS_INPUT_PID", "42")
+    monkeypatch.setattr(Q, "CGEventPostToPid", lambda pid, ev: target.append(pid))
+    hands.key("w")
+    assert target == [42, 42] and not posted

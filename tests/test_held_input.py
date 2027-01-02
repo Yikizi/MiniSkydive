@@ -104,3 +104,28 @@ def test_ctrl_space_bypasses_global_shortcuts(rig, monkeypatch, verb):
     assert Q.CGEventGetFlags(targeted[0][1]) & Q.kCGEventFlagMaskControl
     assert all(Q.CGEventGetIntegerValueField(e, Q.kCGKeyboardEventKeycode) == 49 for _, e in targeted)
     assert all(Q.CGEventGetIntegerValueField(e, Q.kCGKeyboardEventKeycode) != 49 for e in posted)
+
+
+def test_game_input_never_reaches_floating_bar(monkeypatch):
+    targeted = []
+    monkeypatch.setattr(held_input, "_front", lambda: (42, 1))
+    monkeypatch.setattr(executor, "check_macos_permissions", lambda: dict(quartz_available=True, accessibility=True))
+    monkeypatch.setattr(Q, "CGEventPost", lambda *_: pytest.fail("global event"))
+    monkeypatch.setattr(Q, "CGEventPostToPid", lambda pid, ev: targeted.append((pid, Q.CGEventGetType(ev))))
+    runner = executor.MacOSExecutor()
+    runner.input_pid = lambda: 42
+
+    async def run():
+        for verb, args in [
+            ("hold", dict(keys=["w"])), ("press", dict(keys=["space"])), ("type", dict(text="hi")),
+            ("look", dict(dx=5, dy=1)), ("click", dict(x=200,y=50)),
+        ]:
+            result = await runner.execute(ActionCommand(verb, args, verb), None)
+            assert result.ok, result.error
+        runner.input_pid = lambda: None
+        runner.release_inputs()
+
+    asyncio.run(run())
+    assert len(targeted) == 12
+    assert {pid for pid, _ in targeted} == {42}
+    assert targeted[-1][1] == Q.kCGEventKeyUp

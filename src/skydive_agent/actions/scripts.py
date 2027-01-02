@@ -491,6 +491,7 @@ class ScriptTools:
         self.notices: list[str] = []
         self.runner = ScriptRunner()
         self.feed: ScreenFeed | None = None  # a live picture for scripts that use `hands`, if the Mac app is there
+        self.input_pid = None
         self.skills = SkillStore(self.cwd / "skills")
         self._last_ok = ""
         self._ok: dict[str, str] = {}  # by the name the planner gave the script
@@ -522,6 +523,8 @@ class ScriptTools:
             env |= {"PY": f"{lib}/python", "HANDS_PYTHON": sys.executable, "HANDS_LIB": lib}
         if self.screen[0]:
             env["HANDS_W"], env["HANDS_H"] = str(self.screen[0]), str(self.screen[1])
+        if self.input_pid and (pid := self.input_pid()):
+            env["HANDS_INPUT_PID"] = str(pid)
         env["HANDS_EVENTS"] = str(self.cwd / "events.jsonl")
         if self.recording is not None:
             env["HANDS_VIDEO"] = str(self.recording)

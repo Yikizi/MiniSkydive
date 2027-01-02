@@ -378,7 +378,10 @@ _TAG = 0x05C7D1FE  # MiniSkydiveConstants.syntheticEventTag: this came from the 
 
 def _post(e) -> None:
     Q.CGEventSetIntegerValueField(e, Q.kCGEventSourceUserData, _TAG)
-    Q.CGEventPost(Q.kCGHIDEventTap, e)
+    if pid := os.environ.get("HANDS_INPUT_PID"):
+        Q.CGEventPostToPid(int(pid), e)
+    else:
+        Q.CGEventPost(Q.kCGHIDEventTap, e)
 
 
 def _mouse(kind, x, y, button=Q.kCGMouseButtonLeft, n=1) -> None:

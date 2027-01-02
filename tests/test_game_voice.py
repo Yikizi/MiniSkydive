@@ -67,3 +67,31 @@ def test_game_voice_partial_final_and_open_goal(tmp_path):
         await app.runtime.aclose()
         await rt.aclose()
     asyncio.run(run())
+
+
+def test_text_steering_while_muted(tmp_path):
+    async def run():
+        rt, _ = make(tmp_path, Models([], []))
+        rt.cfg.context.runs_dir = str(tmp_path)
+        app = SkydiveAppSession(None, rt)
+        app.live_on = False
+        app._in_game = Mock(return_value=True)
+        app._start_task = AsyncMock()
+        sent = []
+        async def execute(cmd, frame):
+            sent.append(cmd.raw)
+            return ActionResult(cmd, simulated=True)
+        app._wire_executor._local_macos.execute = execute
+        for word in ("edasi", "jump", "stop"):
+            await app.handle_json('{"type":"input.text.append","data":{"text":"' + word + '"}}')
+        assert sent == ["release s", "hold w", "press space", "release"]
+        app._start_task.assert_not_called()
+        await app.handle_json('{"type":"input.text.append","data":{"text":"tee siia aken"}}')
+        app._start_task.assert_awaited_once_with("tee siia aken", source="text")
+        app._in_game.return_value = False
+        await app.handle_json('{"type":"input.text.append","data":{"text":"jump"}}')
+        app._start_task.assert_awaited_with("jump", source="text")
+        assert not app.live_on
+        await app.runtime.aclose()
+        await rt.aclose()
+    asyncio.run(run())

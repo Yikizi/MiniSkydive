@@ -394,6 +394,10 @@ class _SkydiveWireExecutor:
             res = await self._local_executor().execute(cmd, frame)
             return res
 
+        # Keep the nonactivating composer key while the game receives its own events.
+        if (verb in ("type", "press", "hotkey", "move", "click", "right_click", "double_click",
+                     "scroll", "drag", "mouse_down", "mouse_up") and self._session._in_game()):
+            return await self._local_executor().execute(cmd, frame)
         if verb in ("window", "hold", "release", "look") or (
             verb == "press" and getattr(self._local_macos, "_held", None) and self._local_macos._held.down
         ):
@@ -624,6 +628,7 @@ class SkydiveAppSession:
         self.latest_app_seq: int = 0
         self._last_app_frame_at: float = 0.0
         self.client_capabilities: set[str] = set()
+        self._native_companion = False
         self._app_frames_by_seq: dict[int, ScreenFrame] = {}
         self._fresh_frame_futures: dict[str, asyncio.Future[ScreenFrame | None]] = {}
         self._local_watch_seq: int = 0
@@ -677,6 +682,8 @@ class SkydiveAppSession:
         )
         self.runtime.on_event(self._on_runtime_event)
         tools = self.runtime.tools
+        tools.input_pid = self._game_pid
+        self._wire_executor._local_macos.input_pid = self._game_pid
         tools.feed = ScreenFeed(self.emit, busy=lambda: self.runtime._state == "running" or any(s.hands or s.reflex for s in tools.runner.running()))
         self._feed_task: asyncio.Task[str] | None = None
         self._restore_task: asyncio.Task[None] | None = None
@@ -1217,21 +1224,22 @@ class SkydiveAppSession:
         await self.set_label("Working", detail="Action")
         await self.runtime.submit_text(goal, source=source, wait=False, voice_checked=True)
 
-    def _in_game(self) -> bool:
-        if self.mode != "drive" or self._resolved_target() != "macos":
-            return False
-        front = _front_window()
-        if steering.is_game_window(front):
-            return True
-        # macOS can redact titles. Verify the bundled Minecraft JVM, never arbitrary Java.
-        if sys.platform == "darwin" and front.casefold() in ("java | ", "minecraft | "):
-            from AppKit import NSWorkspace
-            app = NSWorkspace.sharedWorkspace().frontmostApplication()
-            path = str(app.executableURL().path()).casefold() if app and app.executableURL() else ""
-            return "/minecraft/runtime/" in path
-        return False
+    def _game_pid(self) -> int | None:
+        if not self._native_companion or sys.platform != "darwin" or self.mode != "drive" or self._resolved_target() != "macos":
+            return None
+        from AppKit import NSWorkspace
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if not app or str(app.localizedName()).casefold() not in ("java", "minecraft", "minecraft java edition"):
+            return None
+        path = str(app.executableURL().path()).casefold() if app.executableURL() else ""
+        if "/minecraft/runtime/" in path or steering.is_game_window(_front_window()):
+            return int(app.processIdentifier())
+        return None
 
-    async def _steer(self, text, seen, started, asr_ms, *, partial):
+    def _in_game(self) -> bool:
+        return bool(self._game_pid())
+
+    async def _steer(self, text, seen, started, asr_ms, *, partial, source="voice"):
         # Even a late final belongs to the original utterance, never to the next one.
         if not started or not text:
             return False
@@ -1267,7 +1275,7 @@ class SkydiveAppSession:
                 break
         done = time.monotonic()
         self.runtime.history.log_actions(0, "# steering " + text, results)
-        self.runtime.history.trace("voice_steer", partial=partial, asr_ms=round(asr_ms),
+        self.runtime.history.trace(f"{source}_steer", partial=partial, asr_ms=round(asr_ms),
                                    since_start_ms=round((done-started)*1000), dispatch_ms=round((done-now)*1000),
                                    actions=[c.raw for c in actions], ok=len(results) == len(actions) and all(r.ok for r in results))
         if actions[-1].verb == "release" and not actions[-1].args["keys"]:
@@ -1572,6 +1580,7 @@ class SkydiveAppSession:
             return
 
         if etype == "session.create":
+            self._native_companion = str(d.get("client", "")).startswith("MiniSkydive.app/")
             modes = d.get("modes") or []
             displays = d.get("displays") or []
             self.modes = MODES.intersection(modes) | {"drive", "dry-run"}
@@ -1730,6 +1739,8 @@ class SkydiveAppSession:
         if etype == "input.text.append":
             text = str(d.get("text") or "").strip()
             if text:
+                if self._in_game() and await self._steer(text, {}, time.monotonic(), 0, partial=False, source="text"):
+                    return
                 await self._start_task(text, source="text")
             return
 

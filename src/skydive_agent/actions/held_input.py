@@ -36,6 +36,7 @@ class HeldInput:
     def __init__(self):
         self.down = []
         self.owner = None
+        self.pid = None
         self.space_pid = None
         self.watcher = None
 
@@ -46,6 +47,7 @@ class HeldInput:
     def _post(self, event, flags, pid=None):
         Q.CGEventSetFlags(event, (Q.CGEventGetFlags(event) & ~sum(_MODS.values())) | flags)
         Q.CGEventSetIntegerValueField(event, Q.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
+        pid = self.pid or pid
         if pid is not None:
             Q.CGEventPostToPid(pid, event)
         else:
@@ -85,7 +87,7 @@ class HeldInput:
             self.release([])
             self.watcher = None
 
-    def execute(self, verb, args):
+    def execute(self, verb, args, *, pid=None):
         if verb == "release":
             self.release(args.get("keys", []))
             return
@@ -95,6 +97,10 @@ class HeldInput:
             raise RuntimeError("Focus changed; released held input")
         if not front:
             raise RuntimeError("No foreground window")
+        if pid is not None and front[0] != pid:
+            raise RuntimeError("Game focus changed before input")
+        if not self.down:
+            self.pid = pid
         if verb == "hold":
             # Validate the full chord first, then press modifiers before other keys.
             keys = sorted((_code(k) for k in args["keys"]), key=lambda k: k not in _MODS)
