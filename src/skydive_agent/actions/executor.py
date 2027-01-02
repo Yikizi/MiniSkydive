@@ -376,6 +376,11 @@ class MacOSExecutor:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
         self.display_target = display_target
+        self._held = None
+
+    def release_inputs(self) -> None:
+        if self._held is not None:
+            self._held.release([])
 
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         t0 = time.perf_counter()
@@ -420,7 +425,14 @@ class MacOSExecutor:
                     "Enable your Terminal/Python in System Settings -> Privacy & Security -> Accessibility."
                 )
 
-            await asyncio.to_thread(self._exec_quartz_sync, verb, cmd.args, frame)
+            if verb in ("hold", "release", "look"):
+                if self._held is None:
+                    from .held_input import HeldInput
+
+                    self._held = HeldInput()
+                self._held.execute(verb, cmd.args)
+            else:
+                await asyncio.to_thread(self._exec_quartz_sync, verb, cmd.args, frame)
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
         except Exception as exc:
             return ActionResult(
@@ -712,7 +724,8 @@ class MacOSExecutor:
         }
         # Only these bits are ours to change: arrows and F-keys carry fn/numpad bits that macOS sets itself.
         all_modifiers = flag_map["cmd"] | flag_map["ctrl"] | flag_map["alt"] | flag_map["shift"]
-        flags = 0
+        held_flags = self._held.flags if self._held else 0
+        flags = held_flags
         main_keys: list[str] = []
         for k in keys:
             mod = MODIFIER_ALIASES.get(k)
@@ -728,16 +741,27 @@ class MacOSExecutor:
         if keycode is None:
             raise ValueError(f"unsupported macOS key name: {key!r}")
 
+        if self._held and keycode in self._held.down:
+            raise ValueError("Release the held key before tapping it")
+        post, destination = Quartz.CGEventPost, Quartz.kCGHIDEventTap
+        if keycode == MAC_KEYCODES["space"] and flags & flag_map["ctrl"]:
+            # Route both edges past global hotkeys, even if focus changes mid-tap.
+            from .held_input import _front
+
+            owner = self._held.owner if held_flags else _front()
+            if not owner:
+                raise RuntimeError("No foreground window for Ctrl+Space")
+            post, destination = Quartz.CGEventPostToPid, owner[0]
         down = Quartz.CGEventCreateKeyboardEvent(None, keycode, True)
         Quartz.CGEventSetIntegerValueField(down, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
         Quartz.CGEventSetFlags(down, (Quartz.CGEventGetFlags(down) & ~all_modifiers) | flags)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+        post(destination, down)
         time.sleep(0.02)
         up = Quartz.CGEventCreateKeyboardEvent(None, keycode, False)
         Quartz.CGEventSetIntegerValueField(up, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
-        # The key up must not carry the modifier: macOS then believes it is still held, for every later event.
-        Quartz.CGEventSetFlags(up, Quartz.CGEventGetFlags(up) & ~all_modifiers)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+        # On key-up keep only modifiers explicitly held by this executor.
+        Quartz.CGEventSetFlags(up, (Quartz.CGEventGetFlags(up) & ~all_modifiers) | held_flags)
+        post(destination, up)
 
 
 def _catmull_rom_smooth(pts: list[tuple[float, float]]) -> list[tuple[float, float]]:

@@ -841,6 +841,8 @@ class SkyDiveRuntime:
 
     async def _stop_locked(self, reason: str) -> None:
         self.history.trace("driver_stop", reason=reason, state=self._state)
+        if release := getattr(self.executor, "release_inputs", None):
+            release()
         self._stop_generation += 1
         # Speech only interrupts: the goal stays open and its script keeps running until we know what was said.
         interrupted = reason.startswith("superseded_by_")

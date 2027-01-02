@@ -260,6 +260,24 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             return ActionCommand(verb=norm_verb, args={"text": text}, raw=line)
         return None
 
+    if first_verb in ("hold", "release", "look"):
+        # A partial DSML opening tag must never become a bare release.
+        if "DSML" in raw_line and "<" in raw_line:
+            return None
+        values = _strip_inline_comment(line).lower().split()[1:]
+        if first_verb == "look":
+            # These are signed relative deltas in either screen coordinate mode.
+            if len(values) != 2 or not all(re.fullmatch(r"[+-]?[0-9]+", v) for v in values):
+                return None
+            try:
+                dx, dy = map(int, values)
+            except ValueError:
+                return None
+            return ActionCommand(first_verb, {"dx": dx, "dy": dy}, line)
+        if (first_verb == "hold" and not values) or not all(re.fullmatch(r"[a-z0-9_]+", v) for v in values):
+            return None
+        return ActionCommand(first_verb, {"keys": values}, line)
+
     try:
         tokens = shlex.split(line)
     except ValueError:

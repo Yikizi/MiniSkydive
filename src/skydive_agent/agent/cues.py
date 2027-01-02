@@ -49,6 +49,7 @@ class Cue:
 class Cues:
     def __init__(self, rt: "SkyDiveRuntime"):
         self.rt = rt
+        self.steering = False
         self.path = rt.history.session_dir / "cues.json"
         self.cues: dict[str, Cue] = {}
         self._tasks: set[asyncio.Task[None]] = set()
@@ -115,11 +116,11 @@ class Cues:
     def _listen(self) -> None:
         """Recognise more often while there are codewords."""
         cfg = self.rt.cfg.vad
-        if self.cues and self._usual is None:
+        if (self.cues or self.steering) and self._usual is None:
             self._usual = {k: getattr(cfg, k) for k in QUICK}
             for k, v in QUICK.items():
                 setattr(cfg, k, v)
-        elif not self.cues and self._usual is not None:
+        elif not (self.cues or self.steering) and self._usual is not None:
             for k, v in self._usual.items():
                 setattr(cfg, k, v)
             self._usual = None

@@ -39,7 +39,8 @@ from ..actions.executor import (
 )
 from ..actions.screen_feed import ScreenFeed
 from ..actions.parser import match_instant_clear, match_instant_partial_prep
-from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS
+from ..agent.runtime import SkyDiveRuntime, _OVERLAY_VERBS, _front_window
+from ..agent import steering
 from ..context.history_store import HistoryStore, frame_retention_from_config
 from ..llm.realtime_bridge import RealtimeSessionBridge, resolve_realtime_provider
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
@@ -322,6 +323,9 @@ class _SkydiveWireExecutor:
         )
         self._alt_executors: dict[tuple[str, str, str], ActionExecutor] = {}
 
+    def release_inputs(self) -> None:
+        self._local_macos.release_inputs()
+
     def _local_executor(self) -> ActionExecutor:
         target = self._session._resolved_target()
         cfg_a = self._session.runtime.cfg.agent
@@ -390,9 +394,11 @@ class _SkydiveWireExecutor:
             res = await self._local_executor().execute(cmd, frame)
             return res
 
-        if verb == "window":
+        if verb in ("window", "hold", "release", "look") or (
+            verb == "press" and getattr(self._local_macos, "_held", None) and self._local_macos._held.down
+        ):
             if self._session._resolved_target() != "macos":
-                return ActionResult(cmd, ok=False, error="Window targeting requires macOS")
+                return ActionResult(cmd, ok=False, error=f"{verb} requires macOS")
             if self._session.mode == "dry-run":
                 return ActionResult(cmd, simulated=True)
             return await self._local_executor().execute(cmd, frame)
@@ -593,6 +599,9 @@ class SkydiveAppSession:
         self._asr_in_flight: int = 0
         self._speech_parts: list[str | None] = []
         self._input_lock = asyncio.Lock()
+        self._steer_seen: dict = {}
+        self._steer_started = 0.0
+        self._steer_last = 0.0
         self._utterance_gen: int = 0
         self._speech_cancel_gen: int = 0
         self._early_dispatch_tasks: set[asyncio.Task[Any]] = set()
@@ -1208,6 +1217,68 @@ class SkydiveAppSession:
         await self.set_label("Working", detail="Action")
         await self.runtime.submit_text(goal, source=source, wait=False, voice_checked=True)
 
+    def _in_game(self) -> bool:
+        if self.mode != "drive" or self._resolved_target() != "macos":
+            return False
+        front = _front_window()
+        if steering.is_game_window(front):
+            return True
+        # macOS can redact titles. Verify the bundled Minecraft JVM, never arbitrary Java.
+        if sys.platform == "darwin" and front.casefold() in ("java | ", "minecraft | "):
+            from AppKit import NSWorkspace
+            app = NSWorkspace.sharedWorkspace().frontmostApplication()
+            path = str(app.executableURL().path()).casefold() if app and app.executableURL() else ""
+            return "/minecraft/runtime/" in path
+        return False
+
+    async def _steer(self, text, seen, started, asr_ms, *, partial):
+        # Even a late final belongs to the original utterance, never to the next one.
+        if not started or not text:
+            return False
+        proposed = seen.copy()
+        actions, matched = steering.match(text, proposed)
+        if not matched or not actions:
+            seen.pop("_candidate", None)
+            return matched
+        # A first syllable ("run" heard as "right") must not latch an extra key.
+        # Recheck sustained input on the next ASR update. Stop and jump stay immediate.
+        if partial and any(c.verb == "hold" for c in actions) and actions[-1].raw != "release":
+            candidate = tuple(c.raw for c in actions)
+            if seen.get("_candidate") != candidate:
+                seen["_candidate"] = candidate
+                return True
+        proposed.pop("_candidate", None)
+        seen.update(proposed)
+        seen.pop("_candidate", None)
+        if started < self._steer_last:
+            return True  # never replay a stale movement as an ordinary desktop task
+        self._steer_last = started
+        now = time.monotonic()
+        results = []
+        for cmd in actions:
+            if not self._in_game():
+                self._wire_executor.release_inputs()
+                break
+            result = await self._wire_executor._local_macos.execute(cmd, self.runtime._latest_frame)
+            results.append(result)
+            if not result.ok:
+                self._wire_executor.release_inputs()
+                await self.emit("error", code="input", message=result.error or "Movement failed")
+                break
+        done = time.monotonic()
+        self.runtime.history.log_actions(0, "# steering " + text, results)
+        self.runtime.history.trace("voice_steer", partial=partial, asr_ms=round(asr_ms),
+                                   since_start_ms=round((done-started)*1000), dispatch_ms=round((done-now)*1000),
+                                   actions=[c.raw for c in actions], ok=len(results) == len(actions) and all(r.ok for r in results))
+        if actions[-1].verb == "release" and not actions[-1].args["keys"]:
+            # Stop the agent as well, so it cannot immediately restart movement.
+            self._watch_paused_by_escape = True
+            if not self.runtime.is_idle or self.runtime.tools.runner.running() or self.runtime._open_goal:
+                await self.runtime.stop_current(reason="user_stop")
+        elif not self.runtime.is_idle:
+            self.runtime._live_stream_notes.append("User just steered directly: " + ", ".join(c.raw for c in actions))
+        return True
+
     def _cancel_partial_asr(self) -> None:
         t = self._partial_asr_task
         if t is not None and not t.done():
@@ -1236,14 +1307,16 @@ class SkydiveAppSession:
                 if gen != self._utterance_gen or not self.runtime.vad.in_speech:
                     return
                 partial = asr_ev.text.strip()
-                cued = self.runtime.cues.hear(partial, self._cues_heard)
+                steered = await self._steer(partial, self._steer_seen, self._steer_started,
+                                            asr_ev.elapsed_ms, partial=True)
+                cued = steered or self.runtime.cues.hear(partial, self._cues_heard)
                 if not partial or _is_voice_filler(partial) or partial == self._last_partial_text:
                     return
                 self._last_partial_text = partial
                 print(f"[ASR PARTIAL] {asr_ev.elapsed_ms:.0f}ms -> {partial!r}", flush=True)
                 await self.emit("live.transcript", role="user", text=partial, final=False)
 
-                if self._speech_parts or getattr(self.runtime.llm, "agent", None) == "codex":
+                if self._steer_started or self._speech_parts or getattr(self.runtime.llm, "agent", None) == "codex":
                     return  # Show partials, but never start a second driver from provisional text.
                 if cued:
                     return  # it is done already; the rest waits for the whole sentence
@@ -1296,7 +1369,9 @@ class SkydiveAppSession:
 
     def _spawn_asr_job(self, pcm16k: bytes, *, continuous: bool = False) -> None:
         self._asr_in_flight += 1
-        heard = self._cues_heard
+        heard = self._cues_heard if continuous else {}
+        steering_seen = self._steer_seen if continuous else {}
+        steering_start = self._steer_started if continuous else (time.monotonic() if self._in_game() else 0.0)
         cancel_gen = self._speech_cancel_gen
 
         # Reserve order before parallel transcription. A breath is not a command boundary.
@@ -1313,11 +1388,13 @@ class SkydiveAppSession:
                         return
                     transcript = asr_ev.text.strip()
                     print(f"[ASR] {asr_ev.elapsed_ms:.0f}ms -> {transcript!r}", flush=True)
-                    cued = self.runtime.cues.hear(transcript, heard)
+                    steered = await self._steer(transcript, steering_seen, steering_start,
+                                                asr_ev.elapsed_ms, partial=False)
+                    cued = not steered and self.runtime.cues.hear(transcript, heard)
                     answering = self.runtime._state == "running" or time.monotonic() - self.asked_at < 25
                     if transcript:
                         await self.emit("live.transcript", role="user", text=transcript, final=True)
-                    ignore = (cued and self.runtime.cues.only_codewords(transcript)) or _is_voice_filler(transcript, answering=answering)
+                    ignore = steered or (cued and self.runtime.cues.only_codewords(transcript)) or _is_voice_filler(transcript, answering=answering)
                     self.runtime.history.trace("speech_final", duration_ms=round(len(pcm16k)/32),
                                                asr_ms=round(asr_ev.elapsed_ms), ignored=bool(ignore))
                     self._pending_asr_elapsed_ms = float(asr_ev.elapsed_ms)
@@ -1422,6 +1499,10 @@ class SkydiveAppSession:
                         self._utterance_gen += 1
                         self._last_partial_text = ""
                         self._cues_heard = {}
+                        self._steer_seen = {}
+                        self._steer_started = time.monotonic() if self._in_game() else 0.0
+                        self.runtime.cues.steering = bool(self._steer_started)
+                        self.runtime.cues._listen()
                         self._early_acted_count = 0
                         self._early_attempt_count = 0
                         self._last_early_partial_len = 0
@@ -1686,6 +1767,9 @@ class SkydiveAppSession:
             return
 
         if etype == "live.stop":
+            self._wire_executor.release_inputs()
+            self.runtime.cues.steering = False
+            self.runtime.cues._listen()
             await self.interrupt_tts("live_stop")
             self.live_on = False
             if self._tts_synth_task is not None and not self._tts_synth_task.done():
@@ -1943,7 +2027,8 @@ class SkydiveAppSession:
     def _on_global_esc(self, is_double: bool) -> None:
         """Called on the asyncio loop when the global monitor detects Escape."""
         busy = (not self.runtime.is_idle) or (self._asr_in_flight > 0) or self._is_tts_speaking()
-        if not busy and not is_double:
+        held = self._wire_executor._local_macos._held
+        if not busy and not is_double and not (held and held.down):
             return
         print(f"[ESC] Physical {'double-' if is_double else ''}Esc detected -> stopping immediately", flush=True)
         asyncio.create_task(self._handle_global_esc(is_double))

@@ -25,7 +25,9 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
         "platform_tips": (
             'macOS tips: use `open_app "App Name"` directly instead of `cmd+space` (which may switch input methods); '
             'use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing. '
-            "Keep `wait` short (300–1500 ms)."
+            "Steer in short bursts and check the view. Follow live corrections within the goal. "
+            "Share controls as agreed, release before handoff and yield to physical input. "
+            "For open-ended builds, choose a useful next section, inspect the result and adapt as you go."
         ),
         "overlay_surface_rule": "directly on the transparent Metal overlay — do NOT open `Preview` or Freeform/Notes",
         "canvas_app_example": '(e.g. `open_app "Freeform"`, never `Preview`)',
@@ -75,7 +77,10 @@ _MACOS_SCRIPT_LIB = ''' Use the ready library with `$PY` (macOS), in screenshot 
        **Never guess a waiting time.** After a click or key, `settle()` waits exactly until its result is on the screen: it waits for the change, then until it is calm, and leaves out videos, spinners, carets and a button that only lights up. It returns False if nothing happened, so check it. `settle(at=(x,y,w,h))` counts only a change there, `react=2` allows a slow start such as a page load. For menus, forms and pages write `patient()` once at the top: then every click, key and `screen()` first waits for the one before, and you need no waiting at all. For a known sign use `wait_color`, `wait_change` or `wait_until`. `time.sleep` is only for things that go by the clock: rhythm, holding a key, a countdown. If a result tells you that sleeps were longer than needed, replace them, also in saved skills.
        **Look back**: the last 30 minutes of the screen are kept as video. `from replay import *` in a script: `timeline(-30)` prints what was done and when the screen moved, `sheet(-30, 0, n=12, box=None, pick="change")` shows you labelled moments on one picture, `look(-12.4, box=(x,y,w,h))` shows one moment enlarged, `track("#e02020", -10, 0, box)` gives the path and speed of something by its color, `changes(t0, t1, box)` when and where it moved, `for t, a in video(t0, t1, box, fps=None):` every picture as an array, `picture(t)`, `show(array_or_image, "label")` shows you any picture you made, `save("x.mp4", t0, t1)`. Times are seconds before now (-12.5), "15:32:10.5" or time.time(). Start with timeline and one sheet, then zoom in where it goes wrong. Use it when something failed twice and you do not know why, when timing or speed matters (measure it, then write the script), when something was too quick for the screenshots, or when the user asks what happened.'''
 
-_MACOS_WINDOW_COMMANDS = """
+_MACOS_INPUT_COMMANDS = """
+     hold w ctrl   (sustain keys or mouse_left / mouse_right; press and click still tap)
+     release w   (release named inputs; bare `release` lets go of all your holds)
+     look DX DY   (signed relative mouse motion, e.g. look -12 4)
      window list   (find a background target without taking focus; rows are [ID,app,title,x,y,width,height] in points)
      window ID click X Y   (window-local points from its top-left in either coordinate mode; use only known positions)
      window ID key cmd+s   (example shortcut for a single-window app; verify the result before continuing)"""
@@ -118,7 +123,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
      scroll X Y DX DY   (pixels; DY>0 scrolls down, DY<0 scrolls up)
      type "text"
      press KEY
-     hotkey KEY+KEY__WINDOW_COMMANDS__
+     hotkey KEY+KEY__INPUT_COMMANDS__
      wait MS
      escalate "brief reason (hand off immediately to slow planner with bash & memory recall tools)"
      noop
@@ -186,7 +191,7 @@ def build_system_prompt(target: str = "macos", *, coord_space: str = "pixel", ho
         _SYSTEM_PROMPT_TEMPLATE
         .replace("__COORD_RULE__", "**normalized to 0..1000 independently on each axis** regardless of screenshot size" if normalized else "**exact screenshot pixel coordinates** matching the resolution `W×H` stated with each screenshot")
         .replace("__BOTTOM_RIGHT__", "`1000 1000`" if normalized else "`W H`")
-        .replace("__WINDOW_COMMANDS__", _MACOS_WINDOW_COMMANDS if resolved == "macos" else "")
+        .replace("__INPUT_COMMANDS__", _MACOS_INPUT_COMMANDS if resolved == "macos" else "")
         .replace("__ACTION_COORDS__", "normalized integers from 0 to 1000 on each axis" if normalized else "exact image pixel coordinates matching the latest screenshot's `W×H` resolution")
         .replace("__PLAN_COORDS__", "normalized coordinates `X, Y` in `0..1000, 0..1000`" if normalized else "exact pixel coordinates `X, Y` in `0..W, 0..H`")
         .replace("__RUN_BASH_SHELL_HINT__", shell_hint)
