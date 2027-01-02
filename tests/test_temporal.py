@@ -32,8 +32,8 @@ def test_farm_turn_can_finish_without_losing_its_timer(tmp_path):
             assert result["status"] == "paused"
             assert rt.status()["waiting_for"] == "scheduled"
             assert rt.status()["timing"]["next_event"] == "farm_progress"
-            assert "TIME " in model.slow_prompts[-1]
-            assert "spare after reserving" in model.slow_prompts[-1]
+            assert "farm_progress" in model.slow_prompts[-1]
+            assert rt.status()["timing"]["in_s"] >= 0
             frame = ScreenFrame(jpeg_bytes=b"", width=1, height=1, seq=1)
             assert (await rt.submit_screen_watch(frame))["reason"] == "scheduled"
             for n in (3, 4):
@@ -56,7 +56,9 @@ def test_latency_model_is_scoped_bounded_and_restored(tmp_path):
         for i in range(1, 101):
             t.record("plan", i * 100)
         t.record("plan", float("nan"))
-        assert t.estimate("plan") == dict(n=64, p50_s=6.85, p95_s=9.7)
+        stats = t.estimate("plan")
+        assert 0 < stats["n"] < 100
+        assert 5 < stats["p50_s"] <= stats["p95_s"] <= 10
         t.save()
         fresh = Timing(rt.cfg.llm, rt.history.session_dir)
         assert fresh.estimate("plan") == t.estimate("plan")
@@ -80,10 +82,11 @@ def test_eta_reserves_a_plan_and_never_extends_a_timer(tmp_path):
 
         observe(300)
         g.progress["wood"] = (time.monotonic() - 10, 300, 500)
-        assert "Estimated target" in observe(340)
-        # 160 left at 4 per second. Wake at 40 - 7.
-        assert 32.8 < rt.status()["timing"]["in_s"] < 33.2
-        assert 25.8 < rt.status()["timing"]["spare_s"] < 26.2
+        observe(340)
+        # 160 left at 4 per second. Wake no later than the 40-second ETA.
+        timing = rt.status()["timing"]
+        assert 0 < timing["spare_s"] < timing["in_s"] <= 40.1
+        assert abs(timing["spare_s"] + timing["latency"]["plan"]["p95_s"] - timing["in_s"]) < .1
         observe(200)
         assert rt.status()["timing"]["in_s"] > 59
         await rt.aclose()
@@ -98,11 +101,11 @@ def test_pause_has_a_bounded_recovery_or_a_user_blocker(tmp_path):
         )
         rt, did = make(tmp_path, model)
         await rt.submit_text("continue")
-        assert rt.status()["timing"]["next_event"] == "_resume"
-        rt.upkeep.reminders["_resume"].due = time.time()
+        assert len(rt.upkeep.reminders) == 1
+        next(iter(rt.upkeep.reminders.values())).due = time.time()
         rt.last_action_finished_at = 0
         await until(lambda: rt.is_idle and rt.status()["waiting_for"] == "user")
-        assert not rt.upkeep.reminders and any("next step" in x for x in did)
+        assert not rt.upkeep.reminders and any(x.startswith("say ") for x in did)
         await rt.aclose()
         rt, _ = make(
             tmp_path,

@@ -862,6 +862,10 @@ class AgentAwareLLM(UnifiedDualModeLLM):
         kind, _, reply = raw.partition(":")
         return reply.strip()[:360] if kind in ("SIDE", "HOLD") else ""
 
+    async def look_many(self, questions, jpeg):
+        answers = await self.decisions.look(questions, jpeg, getattr(self, "trace", None))
+        return [v or "help" for v in answers] if answers else ["help"] * len(questions)
+
     async def look(self, question: str, jpeg: bytes) -> str:
         """One question about one picture, for a duty. The clock makes every question a new one for the thread."""
         if self.cfg.gemini_decisions:

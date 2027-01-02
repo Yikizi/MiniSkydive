@@ -118,12 +118,58 @@ def test_keys_leave_no_modifier_held(posted):
     assert flags[:2] == [True, False] and not any(flags[2:])
 
 
-def test_stops_when_another_app_comes_to_the_front(posted, monkeypatch):
-    monkeypatch.setattr(hands, "front", lambda: ("Mail", ""))
+def test_focus_change_waits_without_misdirecting_click(posted, monkeypatch):
     monkeypatch.setattr(hands, "_app", "Helium")
-    with pytest.raises(SystemExit):
-        hands.click(1, 1)
+    front = ["Mail"]
+    monkeypatch.setattr(hands, "front", lambda: (front[0], ""))
+
+    def resume(_):
+        if front[0] == "Helium":
+            return
+        assert not posted
+        front[0] = "Helium"
+
+    monkeypatch.setattr(hands, "_sleep", resume)
+    hands.click(1, 1)
+    assert [Q.CGEventGetType(e) for e in posted] == [Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp]
+
+
+def test_two_window_targets_never_use_global_input(posted, monkeypatch):
+    import window_hands as wh
+    wins = [dict(id=i, pid=42, app="Test", title=str(i), bounds=dict(X=i, Y=10, Width=300, Height=200))
+            for i in [51, 52]]
+    monkeypatch.setattr(wh, "windows", lambda: wins)
+    got = []
+    monkeypatch.setattr(Q, "CGEventPostToPid", lambda pid,e: got.append((pid,Q.CGEventGetIntegerValueField(e,51))))
+    monkeypatch.setattr(wh, "_local", lambda *args: None)
+    a, b = wh.window(51), wh.window("Test","52")
+    a.click(10,20)
+    b.click(20,30)
+    assert got == [(42,51)]*2 + [(42,52)]*2
+    with pytest.raises(LookupError):
+        a.key("space")
+    wins.pop()
+    with pytest.raises(LookupError):
+        b.click(20,30)
     assert not posted
+
+
+def test_visible_window_uses_feed_but_covered_target_never_reads_occluder(monkeypatch):
+    import window_hands as wh
+    from types import SimpleNamespace
+    w = wh.Window(dict(id=9,pid=6))
+    box = dict(X=20,Y=30,Width=40,Height=50)
+    monkeypatch.setattr(w, "_bounds", lambda: box)
+    feed = SimpleNamespace(newest=lambda: 1, read=lambda *args: (1, np.full((30,30,3), 117, np.uint8)))
+    monkeypatch.setattr(hands, "_feed", lambda: feed)
+    above = []
+    monkeypatch.setattr(Q, "CGWindowListCopyWindowInfo", lambda *args: above)
+    monkeypatch.setattr(Q, "CGWindowListCreateImage", lambda *args: None)
+    img = w.screen()
+    assert img.shape == (50,40,3) and np.all(img==117)
+    above.append({"kCGWindowBounds":box})
+    with pytest.raises(RuntimeError):
+        w.screen()
 
 
 def test_clip_waits_for_the_copy(monkeypatch):

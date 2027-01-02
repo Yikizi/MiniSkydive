@@ -616,7 +616,7 @@ class ScriptTools:
         if call.name and (old := self.runner.find(call.name)) is not None and old.running:
             return self._say(call, f"{call.name} is already running; stop it first or use another name.", ok=False)
         uses_hands = "from hands import" in checked or "import hands" in checked
-        if uses_hands and self.feed and (name := await self.feed.start(*self.screen)):
+        if (uses_hands or "window_hands" in checked) and self.feed and (name := await self.feed.start(*self.screen)):
             env["HANDS_FEED"] = name
         shown = ""
         if "replay" in checked:

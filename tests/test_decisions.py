@@ -36,3 +36,28 @@ def test_decisions_routes_and_abstains():
             await llm.aclose()
 
     asyncio.run(run())
+
+
+def test_multi_question_preserves_mapping_and_keeps_other_answers():
+    async def run():
+        from skydive_agent.llm.decisions import Decisions
+        import json
+        decisions = Decisions()
+        calls = []
+
+        def serve(req):
+            body = json.loads(req.content)
+            calls.append(body)
+            assert len(body["input"]) == 1
+            assert set(body["questions"]) == {"q0", "q1"}
+            return httpx.Response(200, json={"answers": {
+                "q1": {"choice":"yes", "confidence":.4},
+                "q0": {"choice":"no", "confidence":.99},
+            }})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+            decisions.client = client
+            assert await decisions.look(["A?", "B?"], b"frame", None) == ["no", None]
+            assert len(calls) == 1
+
+    asyncio.run(run())

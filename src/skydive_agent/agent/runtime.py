@@ -117,6 +117,7 @@ class Duty:
     look: str = ""  # a small model answers this about the screen; only a yes lets the commands run
     at: tuple[int, int, int, int] | None = None
     looking: asyncio.Task[None] | None = None
+    applied: float = -1e9  # capture start of the newest accepted answer, or last action
     yes_at: float = -1e9
     answer: str = ""
     helped: float = -1e9
@@ -297,6 +298,7 @@ class SkyDiveRuntime:
         self._hands_free.set()
         self._duty_lock = asyncio.Lock()
         self._duty_task: asyncio.Task[None] | None = None
+        self._looks: set[asyncio.Task] = set()
         self.timing = Timing(self.cfg.llm, self.history.session_dir)
         self.upkeep = Upkeep(self)
         self.cues = Cues(self)
@@ -1242,7 +1244,7 @@ class SkyDiveRuntime:
     def _busy_note(self) -> str:
         """What the fast model has to know every turn: who else is using the mouse and keyboard."""
         hands = [s.name for s in self.tools.runner.running() if s.hands]
-        busy = f"The script {', '.join(hands)} is using the mouse and keyboard now: only `wait` until it ends.\n" if hands else ""
+        busy = f"The script {', '.join(hands)} owns desktop input. Wait or escalate independent work to the planner. Avoid competing global input.\n" if hands else ""
         return busy + self.timing.note(self.upkeep, short=True) + self.upkeep.fast_note() + self._duty_note()
 
     def _set_duty(self, call: ToolCall, goal: OpenGoal) -> str:
@@ -1291,16 +1293,20 @@ class SkyDiveRuntime:
             print(f"[DUTY] no picture: {exc}", flush=True)
         return self._latest_frame
 
-    async def _duty_look(self, duty: Duty) -> None:
+    async def _duty_look(self, duty: Duty, peers=()) -> None:
         """Let the small model look. It works beside everything else; only the commands need the mouse and keyboard."""
         t0 = time.monotonic()
+        group = [duty, *peers]
+        elapsed = 0.0
         try:
             async with asyncio.timeout(15):
                 if duty.window and (now := await asyncio.to_thread(_front_window)) != duty.window:
-                    duty.yes_at = -1e9
-                    duty.problem = f"{now[:60]!r} is in front instead of {duty.window[:60]!r}"
-                    duty.previous = None
-                    duty.last = t0 - duty.every_s + 2
+                    for d in group:
+                        d.yes_at = -1e9
+                        d.applied = max(d.applied, t0)
+                        d.problem = f"{now[:60]!r} is in front instead of {d.window[:60]!r}"
+                        d.previous = None
+                        d.last = t0 - d.every_s + 2
                     return
                 frame = await self._quiet_frame()
                 if frame is None:
@@ -1322,17 +1328,33 @@ class SkyDiveRuntime:
                     jpeg = await asyncio.to_thread(_comparison, previous[1], jpeg)
                     question = (f"Top is earlier, bottom is now, {elapsed:.1f}s apart. "
                                 f"If the subject is missing or unreadable answer help. {duty.look}")
-                said = (await self.llm.look(question, jpeg)).strip()  # type: ignore[attr-defined]
+                if peers:
+                    answers = await self.llm.look_many([d.look for d in group], jpeg)
+                else:
+                    answers = [await self.llm.look(question, jpeg)]
         except Exception as exc:
-            duty.previous = None
-            duty.problem = f"could not look: {str(exc)[:100] or type(exc).__name__}"
-            duty.last = time.monotonic() - duty.every_s + 5
+            for d in group:
+                if d.applied < t0:
+                    d.previous = None
+                    d.problem = f"could not look: {str(exc)[:100] or type(exc).__name__}"
+                    d.last = max(d.last, t0)
             return
         self.timing.record("look", (time.monotonic() - t0) * 1000)
+        for d, said in zip(group, answers):
+            goal = self._open_goal
+            if not goal or goal.waiting == "user" or goal.duties.get(d.name) is not d:
+                continue
+            if t0 <= d.applied:
+                self.history.trace("duty_stale", name=d.name)
+                continue
+            d.applied = t0
+            await self._apply_look(d, said.strip(), elapsed)
+
+    async def _apply_look(self, duty: Duty, said: str, elapsed: float) -> None:
         duty.answer, duty.problem = said[:160], ""
         words = re.findall(r"\b(yes|no|help)\b", said, re.I)
         meaning = words[-1].lower() if words else "help"  # it says what it sees first, then decides
-        print(f"[DUTY] {duty.name} looked in {time.monotonic() - t0:.1f}s: {said[:100]}", flush=True)
+        print(f"[DUTY] {duty.name} looked in {time.monotonic() - duty.applied:.1f}s: {said[:100]}", flush=True)
         if duty.notify:
             goal = self._open_goal
             if goal is None or goal.duties.get(duty.name) is not duty or goal.waiting == "user":
@@ -1348,7 +1370,7 @@ class SkyDiveRuntime:
                 duty.runs += 1
                 self.upkeep.notify((f"{duty.name}: {duty.notify} ({duty.answer})", goal.text))
             return
-        duty.last = t0  # interval between observations, including inference time
+        duty.last = max(duty.last, duty.applied)
         if meaning == "yes":
             duty.yes_at = time.monotonic()
             if self._hands_free.is_set():
@@ -1367,13 +1389,34 @@ class SkyDiveRuntime:
             if goal.status == "paused" and time.monotonic() - goal.touched > _PAUSED_GOAL_S:
                 goal.duties.clear()
                 return
+            now = time.monotonic()
+            gemini = self.cfg.llm.gemini_decisions and hasattr(self.llm, "look_many")
+            batches = {}
+            delay = 0.1
             for duty in goal.duties.values():
-                now = time.monotonic()
-                if duty.look and now - duty.last >= duty.every_s and now - duty.yes_at > min(8, duty.every_s) and (duty.looking is None or duty.looking.done()):
-                    duty.looking = asyncio.create_task(self._duty_look(duty))
+                if not duty.look or now - duty.yes_at <= min(8, duty.every_s):
+                    continue
+                left = duty.last + duty.every_s - now
+                if left > 0:
+                    delay = min(delay, left)
+                    continue
+                # Comparisons depend on the previous frame. Only independent looks may overlap.
+                if gemini and not duty.notify:
+                    batches.setdefault((duty.window, duty.at), []).append(duty)
+                elif duty.looking is None or duty.looking.done():
+                    batches[duty.name] = [duty]
+            for group in batches.values():
+                if len(self._looks) >= 10:
+                    break  # sample fresh on the next tick, never enqueue stale frames
+                task = asyncio.create_task(self._duty_look(group[0], group[1:]))
+                self._looks.add(task)
+                task.add_done_callback(self._looks.discard)
+                for d in group:
+                    d.looking = task
+                    d.last = now
             if self._hands_free.is_set():
                 await self._run_due_duties()
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(max(0, now + delay - time.monotonic()))
 
     async def _run_due_duties(self) -> None:
         goal = self._open_goal
@@ -1405,7 +1448,11 @@ class SkyDiveRuntime:
                         results.append(await self.executor.execute(cmd, self._latest_frame))
                         await asyncio.sleep(0.03)
                     duty.problem = next((r.error or "failed" for r in results if not r.ok), "")
-                duty.last, duty.runs, duty.yes_at = time.monotonic(), duty.runs + 1, -1e9
+                duty.runs += 1
+                duty.yes_at = -1e9
+                duty.applied = time.monotonic()  # invalidate pre-action frames without shifting shared sampling
+                if not duty.look:
+                    duty.last = duty.applied
                 print(f"[DUTY] {duty.name} #{duty.runs} {duty.problem or 'ok'}", flush=True)
                 self.history.log_actions(0, f"# duty {duty.name}: {duty.body}", results)
 
@@ -2788,6 +2835,9 @@ class SkyDiveRuntime:
         if self._duty_task is not None:
             self._duty_task.cancel()
             await asyncio.gather(self._duty_task, return_exceptions=True)
+        for job in self._looks:
+            job.cancel()
+        await asyncio.gather(*self._looks, return_exceptions=True)
         await self.tools.runner.stop_all()
         if self.tools.feed is not None:
             await self.tools.feed.stop()

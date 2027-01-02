@@ -42,3 +42,67 @@ def test_notify_compares_without_clicking_and_rearms(tmp_path, monkeypatch):
         await rt.aclose()
 
     asyncio.run(run())
+
+
+def test_previous_frame_cannot_click_after_newer_decision(tmp_path, monkeypatch):
+    async def run():
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 80), "white").save(buf, "JPEG")
+        model = Models([], [])
+        gate = asyncio.Event()
+        started = asyncio.Event()
+
+        async def look(q, jpeg):
+            if not started.is_set():
+                started.set()
+                await gate.wait()
+                return "yes"
+            return "no"
+
+        model.look = look
+        rt, actions = make(tmp_path, model, frames=lambda seq: ScreenFrame(buf.getvalue(), 200, 80))
+        goal = rt._open_goal = OpenGoal("test")
+        monkeypatch.setattr(rt, "_ensure_duty_loop", lambda: None)
+        line = 'set_duty watch every=0.1 look="Ready?": click 1 1'
+        await rt._quick(ReflectionDecision.model_validate_json(plan(line)), goal)
+        d = goal.duties["watch"]
+        first = asyncio.create_task(rt._duty_look(d))
+        await started.wait()
+        await rt._duty_look(d)
+        gate.set()
+        await first
+        assert d.answer == "no" and not actions
+        await rt.aclose()
+    asyncio.run(run())
+
+
+def test_independent_looks_overlap_share_frame_and_bound_concurrency(tmp_path, monkeypatch):
+    async def run():
+        buf = io.BytesIO()
+        Image.new("RGB", (200, 80), "white").save(buf, "JPEG")
+        model = Models([], [])
+        calls = []
+        gate = asyncio.Event()
+
+        async def many(qs, jpeg):
+            calls.append(qs)
+            await gate.wait()
+            return ["yes", "no"]
+
+        model.look_many = many
+        rt, actions = make(tmp_path, model, frames=lambda seq: ScreenFrame(buf.getvalue(), 200, 80))
+        rt.cfg.llm.gemini_decisions = True
+        monkeypatch.setattr("skydive_agent.agent.runtime._front_window", lambda: "Test")
+        goal = rt._open_goal = OpenGoal("test")
+        for i in range(2):
+            line = f'set_duty watch{i} every=0.1 look="Ready {i}?": click {i} 1'
+            await rt._quick(ReflectionDecision.model_validate_json(plan(line)), goal)
+        await until(lambda: len(calls) >= 10)
+        await asyncio.sleep(.2)
+        assert len(calls) == 10 and all(len(q) == 2 for q in calls)
+        gate.set()
+        await until(lambda: bool(actions))
+        await asyncio.sleep(.06)
+        assert actions == ["click 0 1"]
+        await rt.aclose()
+    asyncio.run(run())

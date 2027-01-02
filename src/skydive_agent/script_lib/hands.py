@@ -6,7 +6,7 @@
     PY
 
 All coordinates are screenshot pixels, the same ones the models see. Colors are sRGB, as in CSS.
-Clicks and keys stop the script when another app comes to the front; call follow() after switching on purpose.
+Global input waits for the original app. Use window_hands for background work.
 """
 from __future__ import annotations
 
@@ -305,7 +305,10 @@ def _check() -> None:
     if _patient and _acted:
         settle()
     if front()[0] != _app:
-        sys.exit(f"hands: stopped, {front()[0]!r} is in front instead of {_app!r}")
+        let_go()
+        print(f"[hands] input paused until {_app!r} returns", flush=True)
+        while front()[0] != _app:
+            _sleep(0.05)
 
 
 # ---------------------------------------------------------------- waiting for the result
@@ -386,6 +389,7 @@ def _mouse(kind, x, y, button=Q.kCGMouseButtonLeft, n=1) -> None:
 
 
 def move(x, y) -> None:
+    _check()
     _mouse(Q.kCGEventMouseMoved, x, y)
 
 
