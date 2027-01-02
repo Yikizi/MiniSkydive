@@ -230,6 +230,7 @@ struct FloatingCompanionView: View {
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.primary)
                 .focused($inputFocused)
+                .onReceive(vm.focusComposer) { inputFocused = true }
                 .onSubmit {
                     if hasText { vm.submitDraft() }
                 }

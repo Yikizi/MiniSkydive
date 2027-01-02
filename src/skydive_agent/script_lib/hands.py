@@ -26,6 +26,7 @@ import numpy as np
 import Quartz as Q
 
 import calm
+from mac_keys import ALL_KEYS as _KEYS, MODIFIER_ALIASES
 
 _sleep = getattr(time.sleep, "real", time.sleep)
 
@@ -35,15 +36,9 @@ W = int(os.environ.get("HANDS_W") or 1280)
 H = int(os.environ.get("HANDS_H") or round(W * _bounds.size.height / _bounds.size.width))
 _sx, _sy = _bounds.size.width / W, _bounds.size.height / H
 _srgb = Q.CGColorSpaceCreateWithName(Q.kCGColorSpaceSRGB)
-_MODS = {"cmd": Q.kCGEventFlagMaskCommand, "command": Q.kCGEventFlagMaskCommand, "ctrl": Q.kCGEventFlagMaskControl,
-         "control": Q.kCGEventFlagMaskControl, "alt": Q.kCGEventFlagMaskAlternate, "option": Q.kCGEventFlagMaskAlternate,
-         "opt": Q.kCGEventFlagMaskAlternate, "shift": Q.kCGEventFlagMaskShift}
-_KEYS = dict(zip("asdfhgzxcv", range(10))) | dict(zip("bqweryt123465=97-80]ou[ip", range(11, 36))) | {
-    "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50,
-    "enter": 36, "return": 36, "tab": 48, "space": 49, " ": 49, "backspace": 51, "delete": 51, "esc": 53, "escape": 53,
-    "home": 115, "pageup": 116, "forwarddelete": 117, "end": 119, "pagedown": 121,
-    "left": 123, "right": 124, "down": 125, "up": 126,
-}
+_flags = {"cmd": Q.kCGEventFlagMaskCommand, "ctrl": Q.kCGEventFlagMaskControl,
+          "alt": Q.kCGEventFlagMaskAlternate, "shift": Q.kCGEventFlagMaskShift}
+_MODS = {alias: _flags[name] for alias, name in MODIFIER_ALIASES.items()}
 
 
 # ---------------------------------------------------------------- seeing
@@ -455,6 +450,8 @@ def scroll(dy, dx=0) -> None:
 def _key(code, is_down, flags) -> None:
     e = Q.CGEventCreateKeyboardEvent(None, code, is_down)
     keep = Q.CGEventGetFlags(e) & ~(_MODS["cmd"] | _MODS["ctrl"] | _MODS["alt"] | _MODS["shift"])
+    for held in _pressed:
+        flags |= _MODS.get(held, 0)
     Q.CGEventSetFlags(e, keep | flags)
     _post(e)
 
@@ -480,8 +477,9 @@ def key(combo, hold=0.005) -> None:
     for m in mods:
         flags |= _MODS[m]
     _did(typing=True)
+    code = _KEYS[name]
     _pressed.append(name)
-    _key(_KEYS[name], True, flags)
+    _key(code, True, flags)
     try:
         _sleep(hold)
     finally:
@@ -498,9 +496,10 @@ def press(*names) -> None:
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     for name in names:
         if name.lower() not in _pressed:
+            code = _KEYS[name.lower()]
             _pressed.append(name.lower())
             _did(typing=True)
-            _key(_KEYS[name.lower()], True, 0)
+            _key(code, True, 0)
 
 
 def release(*names) -> None:

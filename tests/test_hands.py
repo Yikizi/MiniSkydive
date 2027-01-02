@@ -237,3 +237,15 @@ def test_script_targets_game_without_typing_in_bar(monkeypatch, posted):
     monkeypatch.setattr(Q, "CGEventPostToPid", lambda pid, ev: target.append(pid))
     hands.key("w")
     assert target == [42, 42] and not posted
+
+
+def test_shift_survives_tapping_a_movement_key(posted):
+    hands.press("shift")
+    try:
+        hands.key("s", hold=0.01)
+    finally:
+        hands.release("shift")
+    assert [bool(Q.CGEventGetFlags(e) & Q.kCGEventFlagMaskShift) for e in posted] == [True, True, True, False]
+    with pytest.raises(KeyError):
+        hands.press("not-a-key")
+    assert not hands._pressed

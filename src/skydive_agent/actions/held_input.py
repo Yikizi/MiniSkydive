@@ -4,13 +4,12 @@ import asyncio
 import Quartz as Q
 
 from .esc_monitor import SYNTHETIC_EVENT_TAG
-from .executor import MAC_KEYCODES, MODIFIER_ALIASES
+from ..script_lib.mac_keys import ALL_KEYS as _CODES
 
 _MODS = {
     55: Q.kCGEventFlagMaskCommand, 56: Q.kCGEventFlagMaskShift,
     58: Q.kCGEventFlagMaskAlternate, 59: Q.kCGEventFlagMaskControl,
 }
-_CODES = MAC_KEYCODES | {"cmd": 55, "shift": 56, "alt": 58, "ctrl": 59}
 _MOUSE = {
     "mouse_left": (Q.kCGMouseButtonLeft, Q.kCGEventLeftMouseDown, Q.kCGEventLeftMouseUp, Q.kCGEventLeftMouseDragged),
     "mouse_right": (Q.kCGMouseButtonRight, Q.kCGEventRightMouseDown, Q.kCGEventRightMouseUp, Q.kCGEventRightMouseDragged),
@@ -29,7 +28,7 @@ def _code(key):
     key = key.strip().lower()
     if key in _MOUSE:
         return key
-    return _CODES[MODIFIER_ALIASES.get(key, key)]
+    return _CODES[key]
 
 
 class HeldInput:
@@ -120,7 +119,9 @@ class HeldInput:
             if key in _MOUSE:
                 button, _, _, kind = _MOUSE[key]
                 break
-        event = Q.CGEventCreateMouseEvent(None, kind, (p.x + dx, p.y + dy), button)
+        # A captured Minecraft cursor stays anchored. Send only the relative deltas to GLFW.
+        point = p if pid is not None else (p.x + dx, p.y + dy)
+        event = Q.CGEventCreateMouseEvent(None, kind, point, button)
         Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventDeltaX, dx)
         Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventDeltaY, dy)
         self._post(event, self.flags)

@@ -49,6 +49,8 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
         setupFloatingPanel()
 
         vm.overlay.floatingBarWindow = floatingPanel
+        // GLFW needs keyboard focus to recapture the mouse, even with auto-pause off.
+        vm.onGameSubmit = { [weak self] in self?.floatingPanel?.orderOut(nil) }
         vm.onToggleBarRequested = { [weak self] in
             self?.toggleFloatingPanel(focus: true)
         }
@@ -313,12 +315,14 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate, NSMenuDeleg
         panel.orderFrontRegardless()
         if focus {
             panel.makeKey()
+            vm.focusComposer.send()
         }
     }
 
     func toggleFloatingPanel(focus: Bool = false) {
         guard let panel = floatingPanel else { return }
-        if panel.isVisible {
+        // A visible bar may have lost the keyboard to the game. Focus it before toggling it away.
+        if panel.isVisible && (!focus || (panel.isKeyWindow && panel.firstResponder is NSTextView)) {
             panel.orderOut(nil)
         } else {
             showFloatingPanel(focus: focus)

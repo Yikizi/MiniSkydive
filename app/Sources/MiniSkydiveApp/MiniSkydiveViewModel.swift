@@ -171,6 +171,8 @@ final class MiniSkydiveViewModel: ObservableObject {
     private var permissionTimer: Timer?
     private var lastScreenRetryAt: Date = .distantPast
     private var cancellables = Set<AnyCancellable>()
+    let focusComposer = PassthroughSubject<Void, Never>()
+    var onGameSubmit: (() -> Void)?
     var onToggleBarRequested: (() -> Void)?
 
     init() {
@@ -728,6 +730,10 @@ final class MiniSkydiveViewModel: ObservableObject {
         let text = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         draftText = ""
+        if let app = NSWorkspace.shared.frontmostApplication,
+           app.executableURL?.path.lowercased().contains("/minecraft/runtime/") == true {
+            onGameSubmit?()
+        }
         session.sendText(text)
     }
 

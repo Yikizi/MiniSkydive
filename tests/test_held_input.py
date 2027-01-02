@@ -129,3 +129,18 @@ def test_game_input_never_reaches_floating_bar(monkeypatch):
     assert len(targeted) == 12
     assert {pid for pid, _ in targeted} == {42}
     assert targeted[-1][1] == Q.kCGEventKeyUp
+
+
+def test_captured_camera_moves_by_delta_without_warping(monkeypatch):
+    monkeypatch.setattr(held_input, "_front", lambda: (42, 1))
+    monkeypatch.setattr(Q, "CGEventPost", lambda *_: pytest.fail("unexpected desktop event"))
+    location = Q.CGEventGetLocation
+    monkeypatch.setattr(Q, "CGEventGetLocation", lambda e: Q.CGPointMake(855, 575))
+    sent = []
+    monkeypatch.setattr(Q, "CGEventPostToPid", lambda pid, event: sent.append((pid, event)))
+    held_input.HeldInput().execute("look", {"dx": 37, "dy": -160}, pid=42)
+    pid, event = sent[0]
+    assert pid == 42
+    assert tuple(location(event)) == (855, 575)
+    assert Q.CGEventGetIntegerValueField(event, Q.kCGMouseEventDeltaX) == 37
+    assert Q.CGEventGetIntegerValueField(event, Q.kCGMouseEventDeltaY) == -160
